@@ -17,6 +17,7 @@
 - python watch_local.py --export-session    بعد --login: يحفظ session.json (سرّي، لا ترفعه)
 - أو بدون تسجيل دخول في نافذة السكربت: سجّل دخولك في كروم العادي، صدّر الكوكيز بإضافة Cookie-Editor
   (Export ثم JSON) باسم cookies.json بجانب السكربت، ثم: python watch_local.py --import-cookies
+  (وبعدها أي أمر يفتح النافذة يحمّل كوكيز session.json تلقائيًا، فتكون مسجّل دخول)
 - أضف في Secrets بالمستودع: WEBOOK_STATE (محتوى session.json) و POSITIONS (محتوى positions.json)
   و TG_TOKEN و TG_CHAT_ID. الرابط يتغير بمتغير EVENT_URL إن احتجت.
 - قد تمنعه حماية Cloudflare على سيرفرات GitHub؛ السكربت يبلّغك على تيليجرام لو صار كذا.
@@ -272,6 +273,11 @@ def main():
         ctx = p.chromium.launch_persistent_context(
             PROFILE, channel="chrome", headless=False, viewport=VIEWPORT, device_scale_factor=1)
         ctx.add_init_script(TRACK_JS)
+        if SESSION_FILE.exists() and not a.export_session:
+            try:  # يستخدم كوكيز الجلسة المستوردة، فتفتح النافذة وأنت مسجّل دخول
+                ctx.add_cookies(json.loads(SESSION_FILE.read_text(encoding="utf-8"))["cookies"])
+            except Exception as e:
+                print("ما قدرت أحمّل session.json:", e)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         if a.login:
             page.goto(URL)
