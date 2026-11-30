@@ -19,6 +19,7 @@
   (Export ثم JSON) باسم cookies.json بجانب السكربت، ثم: python watch_local.py --import-cookies
 - أضف في Secrets بالمستودع: WEBOOK_STATE (محتوى session.json)
   و TG_TOKEN و TG_CHAT_ID. الرابط يتغير بمتغير EVENT_URL إن احتجت.
+- بروكسي (اختياري، مثلًا سعودي سكني عشان الأسعار بالريال): سر باسم PROXY_URL بصيغة http://user:pass@host:port
 - قد تمنعه حماية Cloudflare على سيرفرات GitHub؛ السكربت يبلّغك على تيليجرام لو صار كذا.
 
 التنبيه لمحادثتك الخاصة فقط: ضع TG_TOKEN و TG_CHAT_ID في ملف .env بجانب السكربت
@@ -80,6 +81,22 @@ def load_env():
             if "=" in line and not line.strip().startswith("#"):
                 k, v = line.split("=", 1)
                 os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+def proxy_cfg():
+    """بروكسي اختياري من PROXY_URL (مثل http://user:pass@host:port). يمرّر لبلاي رايت بدون طباعة البيانات."""
+    raw = (os.environ.get("PROXY_URL") or "").strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = "http://" + raw
+    u = urllib.parse.urlparse(raw)
+    cfg = {"server": f"{u.scheme}://{u.hostname}:{u.port}"}
+    if u.username:
+        cfg["username"] = urllib.parse.unquote(u.username)
+        cfg["password"] = urllib.parse.unquote(u.password or "")
+    print("بروكسي مفعّل:", u.hostname)
+    return cfg
 
 
 def tg(method, fields, files=None):
@@ -305,7 +322,7 @@ def ci_run():
     was = state.get("was", {})
     prev = state.get("status", "ok")
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(headless=True, proxy=proxy_cfg())
         ctx = make_context(browser, raw)
         page = ctx.new_page()
         try:
@@ -332,7 +349,7 @@ def snap_run():
     st = "error"
     png = None
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(headless=True, proxy=proxy_cfg())
         ctx = make_context(browser, raw)
         page = ctx.new_page()
         try:
