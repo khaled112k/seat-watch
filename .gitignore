@@ -3,3 +3,5 @@ discover/
 *.png
 .env
 positions.json
+session.json
+state.json
