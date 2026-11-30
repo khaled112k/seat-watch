@@ -183,6 +183,50 @@ def import_cookies():
     print("تم تحويل", len(cookies), "كوكي إلى", SESSION_FILE, "- سرّي: حطه في GitHub Secret باسم WEBOOK_STATE ثم احذف cookies.json")
 
 
+SAME_SITE = {"no_restriction": "None", "none": "None", "lax": "Lax", "strict": "Strict"}
+
+
+def clean_cookies(items):
+    """يرتّب الكوكيز بصيغة يقبلها Playwright ويتجاوز أي كوكي ناقص أو غلط."""
+    out = []
+    for c in items:
+        try:
+            ss = SAME_SITE.get(str(c.get("sameSite", "")).lower(), "Lax")
+            exp = c.get("expires", c.get("expirationDate"))
+            exp = float(exp) if exp not in (None, "", False) and not c.get("session") else -1
+            out.append({
+                "name": str(c["name"]),
+                "value": str(c["value"]),
+                "domain": str(c["domain"]),
+                "path": str(c.get("path") or "/"),
+                "expires": exp,
+                "httpOnly": bool(c.get("httpOnly")),
+                "secure": bool(c.get("secure")) or ss == "None",
+                "sameSite": ss,
+            })
+        except Exception:
+            continue
+    return out
+
+
+def make_context(browser, raw):
+    """ينشئ سياق متصفح ويضيف الكوكيز واحد واحد (يقبل session.json أو تصدير Cookie-Editor)."""
+    data = json.loads(raw)
+    items = data.get("cookies", []) if isinstance(data, dict) else data
+    cookies = clean_cookies(items)
+    print("كوكيز:", len(cookies), "من", len(items))
+    ctx = browser.new_context(viewport=VIEWPORT, device_scale_factor=1)
+    bad = []
+    for c in cookies:
+        try:
+            ctx.add_cookies([c])
+        except Exception:
+            bad.append(c["name"])
+    if bad:
+        print("كوكيز مرفوضة (أسماء فقط):", bad)
+    return ctx
+
+
 def check_cycle(page, pos, was, settle=6000):
     """يفحص مرة وحدة. يرجع الحالة: ok / login / blocked، ويحدّث was."""
     f = open_map(page, settle)
@@ -222,13 +266,13 @@ def monitor(page, interval):
 def ci_run():
     """تشغيل مرة وحدة على GitHub Actions: جلسة محفوظة + متصفح بدون واجهة."""
     pos = json.loads(os.environ["POSITIONS"])
-    session = json.loads(os.environ["WEBOOK_STATE"])
+    raw = os.environ["WEBOOK_STATE"]
     state = json.loads(STATE_FILE.read_text(encoding="utf-8")) if STATE_FILE.exists() else {}
     was = state.get("was", {})
     prev = state.get("status", "ok")
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        ctx = browser.new_context(storage_state=session, viewport=VIEWPORT, device_scale_factor=1)
+        ctx = make_context(browser, raw)
         page = ctx.new_page()
         try:
             st = check_cycle(page, pos, was, settle=10000)
@@ -250,12 +294,12 @@ def ci_run():
 
 def snap_run():
     """يفتح الخريطة على GitHub ويرسل لقطة الشاشة (ملف PNG كامل الدقة) لمحادثتك. لا يحتاج positions."""
-    session = json.loads(os.environ["WEBOOK_STATE"])
+    raw = os.environ["WEBOOK_STATE"]
     st = "error"
     png = None
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        ctx = browser.new_context(storage_state=session, viewport=VIEWPORT, device_scale_factor=1)
+        ctx = make_context(browser, raw)
         page = ctx.new_page()
         try:
             f = open_map(page, settle=12000)
