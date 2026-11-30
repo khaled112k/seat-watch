@@ -15,6 +15,8 @@
 
 للتشغيل على GitHub Actions (وضع --ci):
 - python watch_local.py --export-session    بعد --login: يحفظ session.json (سرّي، لا ترفعه)
+- أو بدون تسجيل دخول في نافذة السكربت: سجّل دخولك في كروم العادي، صدّر الكوكيز بإضافة Cookie-Editor
+  (Export ثم JSON) باسم cookies.json بجانب السكربت، ثم: python watch_local.py --import-cookies
 - أضف في Secrets بالمستودع: WEBOOK_STATE (محتوى session.json) و POSITIONS (محتوى positions.json)
   و TG_TOKEN و TG_CHAT_ID. الرابط يتغير بمتغير EVENT_URL إن احتجت.
 - قد تمنعه حماية Cloudflare على سيرفرات GitHub؛ السكربت يبلّغك على تيليجرام لو صار كذا.
@@ -155,6 +157,30 @@ def calibrate(page):
     print("محتواها (للسر POSITIONS في GitHub):", json.dumps(pos))
 
 
+def import_cookies():
+    """يحوّل كوكيز Cookie-Editor (cookies.json) إلى session.json بصيغة Playwright، بدون فتح متصفح."""
+    src = HERE / "cookies.json"
+    if not src.exists():
+        raise SystemExit("ما لقيت cookies.json بجانب السكربت")
+    same = {"no_restriction": "None", "lax": "Lax", "strict": "Strict"}
+    cookies = []
+    for c in json.loads(src.read_text(encoding="utf-8")):
+        ss = same.get(str(c.get("sameSite", "")).lower(), "Lax")
+        exp = c.get("expirationDate")
+        cookies.append({
+            "name": c["name"],
+            "value": c["value"],
+            "domain": c["domain"],
+            "path": c.get("path", "/"),
+            "expires": float(exp) if exp and not c.get("session") else -1,
+            "httpOnly": bool(c.get("httpOnly")),
+            "secure": bool(c.get("secure")) or ss == "None",
+            "sameSite": ss,
+        })
+    SESSION_FILE.write_text(json.dumps({"cookies": cookies, "origins": []}), encoding="utf-8")
+    print("تم تحويل", len(cookies), "كوكي إلى", SESSION_FILE, "- سرّي: حطه في GitHub Secret باسم WEBOOK_STATE ثم احذف cookies.json")
+
+
 def check_cycle(page, pos, was, settle=6000):
     """يفحص مرة وحدة. يرجع الحالة: ok / login / blocked، ويحدّث was."""
     f = open_map(page, settle)
@@ -226,6 +252,7 @@ def main():
     ap.add_argument("--login", action="store_true")
     ap.add_argument("--calibrate", action="store_true")
     ap.add_argument("--export-session", action="store_true")
+    ap.add_argument("--import-cookies", action="store_true")
     ap.add_argument("--ci", action="store_true")
     ap.add_argument("--test", action="store_true")
     ap.add_argument("--interval", type=int, default=60)
@@ -233,6 +260,9 @@ def main():
 
     if a.test:
         print("تم" if tg("sendMessage", {"text": "✅ تجربة تنبيه seat-watch"}) else "فشل")
+        return
+    if a.import_cookies:
+        import_cookies()
         return
     if a.ci:
         ci_run()
