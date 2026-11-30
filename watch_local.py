@@ -20,6 +20,7 @@
   (وبعدها أي أمر يفتح النافذة يحمّل كوكيز session.json تلقائيًا، فتكون مسجّل دخول)
 - أضف في Secrets بالمستودع: WEBOOK_STATE (محتوى session.json) و POSITIONS (محتوى positions.json)
   و TG_TOKEN و TG_CHAT_ID. الرابط يتغير بمتغير EVENT_URL إن احتجت.
+- --snap: يفتح الخريطة على GitHub ويرسل لقطتها لتيليجرام (workflow اسمه snap)، لا يحتاج positions.
 - قد تمنعه حماية Cloudflare على سيرفرات GitHub؛ السكربت يبلّغك على تيليجرام لو صار كذا.
 
 التنبيه لمحادثتك الخاصة فقط: ضع TG_TOKEN و TG_CHAT_ID في ملف .env بجانب السكربت
@@ -247,6 +248,32 @@ def ci_run():
     STATE_FILE.write_text(json.dumps({"status": st, "was": was}), encoding="utf-8")
 
 
+def snap_run():
+    """يفتح الخريطة على GitHub ويرسل لقطة الشاشة (ملف PNG كامل الدقة) لمحادثتك. لا يحتاج positions."""
+    session = json.loads(os.environ["WEBOOK_STATE"])
+    st = "error"
+    png = None
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        ctx = browser.new_context(storage_state=session, viewport=VIEWPORT, device_scale_factor=1)
+        page = ctx.new_page()
+        try:
+            f = open_map(page, settle=12000)
+            st = "الخريطة فتحت" if f else "الخريطة ما فتحت (دخول أو حماية)"
+        except Exception as e:
+            print("خطأ:", e)
+        try:
+            png = page.screenshot(scale="css")
+        except Exception as e:
+            print("خطأ بالتصوير:", e)
+        browser.close()
+    print("الحالة:", st)
+    if png:
+        tg("sendDocument", {"caption": f"لقطة الخريطة - {st}"}, {"document": ("map.png", png)})
+    else:
+        tg("sendMessage", {"text": f"فشل التصوير - {st}"})
+
+
 def main():
     load_env()
     ap = argparse.ArgumentParser()
@@ -255,6 +282,7 @@ def main():
     ap.add_argument("--export-session", action="store_true")
     ap.add_argument("--import-cookies", action="store_true")
     ap.add_argument("--ci", action="store_true")
+    ap.add_argument("--snap", action="store_true")
     ap.add_argument("--test", action="store_true")
     ap.add_argument("--interval", type=int, default=60)
     a = ap.parse_args()
@@ -267,6 +295,9 @@ def main():
         return
     if a.ci:
         ci_run()
+        return
+    if a.snap:
+        snap_run()
         return
 
     with sync_playwright() as p:
