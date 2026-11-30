@@ -26,7 +26,7 @@ jobs:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           WEBOOK_STATE: ${{ secrets.WEBOOK_STATE }}
-          POSITIONS: ${{ secrets.POSITIONS }}
+          PROXY_URL: ${{ secrets.PROXY_URL }}
       - uses: actions/cache/save@v4
         if: always()
         with:
