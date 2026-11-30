@@ -115,13 +115,15 @@ def chart_frame(page, timeout=60):
 
 
 def dismiss(page):
-    """يقفل نافذة الكوكيز ونافذة شرح اختيار المقعد اللي تغطي الخريطة."""
+    """يقفل نافذة الكوكيز ونافذة شرح اختيار المقعد (الثانية داخل إطار الخريطة)."""
     for name in ["رفض الكل الغير ضروري", "حسناً", "حسنا"]:
-        try:
-            page.get_by_text(name, exact=True).first.click(timeout=4000)
-            page.wait_for_timeout(1200)
-        except Exception:
-            pass
+        for fr in list(page.frames):
+            try:
+                fr.get_by_text(name, exact=True).first.click(timeout=2500)
+                page.wait_for_timeout(1200)
+                break
+            except Exception:
+                pass
 
 
 def open_map(page, settle=6000):
@@ -129,8 +131,9 @@ def open_map(page, settle=6000):
     page.wait_for_timeout(5000)
     dismiss(page)
     f = chart_frame(page, timeout=40)
-    dismiss(page)
     page.wait_for_timeout(settle)  # يخلص تحميل الخريطة
+    dismiss(page)  # نافذة الشرح تظهر بعد تحميل الخريطة
+    page.wait_for_timeout(1500)
     return f
 
 
