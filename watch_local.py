@@ -17,7 +17,6 @@
 - python watch_local.py --export-session    بعد --login: يحفظ session.json (سرّي، لا ترفعه)
 - أو بدون تسجيل دخول في نافذة السكربت: سجّل دخولك في كروم العادي، صدّر الكوكيز بإضافة Cookie-Editor
   (Export ثم JSON) باسم cookies.json بجانب السكربت، ثم: python watch_local.py --import-cookies
-  (وبعدها أي أمر يفتح النافذة يحمّل كوكيز session.json تلقائيًا، فتكون مسجّل دخول)
 - أضف في Secrets بالمستودع: WEBOOK_STATE (محتوى session.json) و POSITIONS (محتوى positions.json)
   و TG_TOKEN و TG_CHAT_ID. الرابط يتغير بمتغير EVENT_URL إن احتجت.
 - --snap: يفتح الخريطة على GitHub ويرسل لقطتها لتيليجرام (workflow اسمه snap)، لا يحتاج positions.
@@ -115,9 +114,22 @@ def chart_frame(page, timeout=60):
     return None
 
 
+def dismiss(page):
+    """يقفل نافذة الكوكيز ونافذة شرح اختيار المقعد اللي تغطي الخريطة."""
+    for name in ["رفض الكل الغير ضروري", "حسناً", "حسنا"]:
+        try:
+            page.get_by_text(name, exact=True).first.click(timeout=4000)
+            page.wait_for_timeout(1200)
+        except Exception:
+            pass
+
+
 def open_map(page, settle=6000):
     page.goto(URL, wait_until="domcontentloaded", timeout=60000)
-    f = chart_frame(page)
+    page.wait_for_timeout(5000)
+    dismiss(page)
+    f = chart_frame(page, timeout=40)
+    dismiss(page)
     page.wait_for_timeout(settle)  # يخلص تحميل الخريطة
     return f
 
@@ -304,6 +316,7 @@ def snap_run():
         try:
             f = open_map(page, settle=12000)
             st = "الخريطة فتحت" if f else "الخريطة ما فتحت (دخول أو حماية)"
+            print("الإطارات:", [fr.url[:60] for fr in page.frames])
         except Exception as e:
             print("خطأ:", e)
         try:
