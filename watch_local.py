@@ -1,4 +1,4 @@
-"""يراقب خريطة ويبوك التفاعلية بالتصوير فقط، وينبّهك لما يتلوّن مربع L9 أو L11.
+"""يراقب خريطة ويبوك التفاعلية بالتصوير فقط، وينبّهك لما يتلوّن قسم تراقبه (مثل S54).
 
 الفكرة: المربع اللي ما فيه مقاعد يظهر رمادي/داكن، ولما يتوفر فيه مقاعد يتلوّن.
 السكربت يصوّر الصفحة، ويقيس تشبّع اللون عند موقع كل مربع، وإذا صار ملوّن يرسل لك لقطة على تيليجرام.
@@ -9,7 +9,7 @@
 
 الخطوات على جهازك:
 1) python watch_local.py --login            سجّل دخولك بنفسك في النافذة ثم Enter
-2) python watch_local.py --calibrate        اضغط وسط مربع L9 ثم L11 (بدون اختيار مقعد)
+2) اكتب في sections.txt الأقسام اللي تبيها (مثال: S54,S55)
 3) python watch_local.py --test             رسالة تجربة لمحادثتك
 4) python watch_local.py --interval 60      المراقبة
 
@@ -17,9 +17,8 @@
 - python watch_local.py --export-session    بعد --login: يحفظ session.json (سرّي، لا ترفعه)
 - أو بدون تسجيل دخول في نافذة السكربت: سجّل دخولك في كروم العادي، صدّر الكوكيز بإضافة Cookie-Editor
   (Export ثم JSON) باسم cookies.json بجانب السكربت، ثم: python watch_local.py --import-cookies
-- أضف في Secrets بالمستودع: WEBOOK_STATE (محتوى session.json) و POSITIONS (محتوى positions.json)
+- أضف في Secrets بالمستودع: WEBOOK_STATE (محتوى session.json)
   و TG_TOKEN و TG_CHAT_ID. الرابط يتغير بمتغير EVENT_URL إن احتجت.
-- --snap: يفتح الخريطة على GitHub ويرسل لقطتها لتيليجرام (workflow اسمه snap)، لا يحتاج positions.
 - قد تمنعه حماية Cloudflare على سيرفرات GitHub؛ السكربت يبلّغك على تيليجرام لو صار كذا.
 
 التنبيه لمحادثتك الخاصة فقط: ضع TG_TOKEN و TG_CHAT_ID في ملف .env بجانب السكربت
@@ -47,7 +46,26 @@ POS_FILE = HERE / "positions.json"
 STATE_FILE = HERE / "state.json"
 SESSION_FILE = HERE / "session.json"
 VIEWPORT = {"width": 1400, "height": 900}  # لازم يكون ثابت بين المعايرة والمراقبة
-SECTIONS = ["L9", "L11"]
+SECTIONS_FILE = HERE / "sections.txt"  # الأقسام اللي تراقبها، مفصولة بفاصلة (مثال: S54,S55)
+FRAC_MIN = 0.12  # أقل نسبة بكسلات ملوّنة داخل القسم لاعتباره "متاح"
+# مواقع الأقسام بالبكسل (لقطة 1400x900) محسوبة من لقطة الخريطة؛ مركز كل قسم
+_SCREEN = {
+    "S50": (1060, 457), "S51": (1098, 457), "S52": (1149, 457),
+    "S53": (1060, 494), "S54": (1098, 494), "S55": (1149, 494),
+    "S56": (1060, 534), "S57": (1098, 534), "S58": (1149, 534),
+    "S59": (1060, 574), "S60": (1098, 574), "S61": (1149, 574),
+    "S62": (1060, 614), "S63": (1098, 614), "S64": (1149, 614),
+    "S65": (1060, 654), "S66": (1098, 654), "S67": (1149, 654),
+    "S68": (1060, 687), "S69": (1098, 687), "S70": (1149, 687),
+    "S27": (620, 460), "S26": (680, 460), "S25": (722, 461),
+    "S24": (620, 491), "S23": (680, 491), "S22": (722, 491),
+    "S21": (620, 528), "S20": (680, 528), "S19": (722, 528),
+    "S18": (620, 570), "S17": (680, 570), "S16": (722, 570),
+    "S15": (620, 611), "S14": (680, 611), "S13": (722, 611),
+    "S12": (620, 651), "S11": (680, 651), "S10": (722, 651),
+    "S09": (620, 682), "S08": (680, 682), "S07": (722, 682),
+}
+SEC_POS = {k: (round((x - 86) / 0.852), round(y / 0.852)) for k, (x, y) in _SCREEN.items()}
 SAT_MIN = 0.35  # أقل تشبّع يعتبر "ملوّن"
 VAL_MIN = 0.25  # أقل سطوع
 RADIUS = 3      # نصف قطر المنطقة المقاسة بالبكسل حول نقطة المربع
@@ -143,35 +161,36 @@ def shot(page):
     return page.screenshot(scale="css")
 
 
-def measure(png, x, y):
+def watched():
+    raw = os.environ.get("WATCH") or (SECTIONS_FILE.read_text(encoding="utf-8") if SECTIONS_FILE.exists() else "S54")
+    names = [x.strip().upper() for x in raw.replace("\n", ",").split(",") if x.strip()]
+    return [n for n in names if n in SEC_POS] or ["S54"]
+
+
+def colored_frac(png, x, y, w=16, h=12):
+    """نسبة البكسلات الملوّنة (تشبّع وسطوع كافيين) داخل مستطيل حول مركز القسم."""
     img = Image.open(io.BytesIO(png)).convert("RGB")
-    box = img.crop((int(x) - RADIUS, int(y) - RADIUS, int(x) + RADIUS + 1, int(y) + RADIUS + 1))
-    px = list(box.getdata())
-    sat = sum(colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)[1] for r, g, b in px) / len(px)
-    val = sum(colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)[2] for r, g, b in px) / len(px)
-    return sat, val
+    n = c = 0
+    for i in range(max(0, x - w), min(img.width, x + w + 1)):
+        for j in range(max(0, y - h), min(img.height, y + h + 1)):
+            r, g, b = img.getpixel((i, j))
+            _, sat, val = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+            n += 1
+            c += sat >= SAT_MIN and val >= VAL_MIN
+    return c / max(n, 1)
 
 
-def is_colored(sat, val):
-    return sat >= SAT_MIN and val >= VAL_MIN
-
-
-def calibrate(page):
-    pos = {}
-    for s in SECTIONS:
-        f = open_map(page)
-        if not f:
-            raise SystemExit("الخريطة ما فتحت، شغّل --login أول")
-        input(f"اضغط بالماوس على وسط مربع {s} في الخريطة (بدون اختيار مقعد)، وبعدها اضغط Enter هنا...")
-        last = f.evaluate("window.__lc || null")
-        if not last:
-            raise SystemExit("ما التقطت ضغطتك، جرّب مرة ثانية")
-        off = f.frame_element().bounding_box()
-        pos[s] = [off["x"] + last[0], off["y"] + last[1]]
-        print(s, "->", pos[s])
-    POS_FILE.write_text(json.dumps(pos), encoding="utf-8")
-    print("تم حفظ المواقع في", POS_FILE)
-    print("محتواها (للسر POSITIONS في GitHub):", json.dumps(pos))
+def annotate(png, names, hot):
+    from PIL import ImageDraw
+    img = Image.open(io.BytesIO(png)).convert("RGB")
+    d = ImageDraw.Draw(img)
+    for n in names:
+        x, y = SEC_POS[n]
+        col = (255, 40, 40) if n in hot else (255, 255, 255)
+        d.rectangle((x - 24, y - 20, x + 24, y + 20), outline=col, width=3 if n in hot else 1)
+    out = io.BytesIO()
+    img.save(out, "PNG")
+    return out.getvalue()
 
 
 def import_cookies():
@@ -242,7 +261,7 @@ def make_context(browser, raw):
     return ctx
 
 
-def check_cycle(page, pos, was, settle=6000):
+def check_cycle(page, was, settle=6000):
     """يفحص مرة وحدة. يرجع الحالة: ok / login / blocked، ويحدّث was."""
     f = open_map(page, settle)
     if not f:
@@ -253,24 +272,25 @@ def check_cycle(page, pos, was, settle=6000):
             pass
         return "login" if "تسجيل الدخول" in text else "blocked"
     png = shot(page)
-    for s in SECTIONS:
-        sat, val = measure(png, *pos[s])
-        now = is_colored(sat, val)
-        print(time.strftime("%H:%M:%S"), s, "ملوّن!" if now else "ما فيه", f"(تشبع={sat:.2f} سطوع={val:.2f})")
-        if now and not was.get(s):
-            alert(f"🎟 تلوّن مربع {s} - تحقق الآن\n{URL}", png)
-        was[s] = now
+    names = watched()
+    now_map = {}
+    for s in names:
+        fr = colored_frac(png, *SEC_POS[s])
+        now_map[s] = fr >= FRAC_MIN
+        print(time.strftime("%H:%M:%S"), s, "متاح!" if now_map[s] else "غير متاح", f"(نسبة={fr:.2f})")
+    new = [s for s in names if now_map[s] and not was.get(s)]
+    if new:
+        alert(f"🎟 نزلت تذاكر في: {', '.join(new)}\n{URL}", annotate(png, names, new))
+    for s in names:
+        was[s] = now_map[s]
     return "ok"
 
 
 def monitor(page, interval):
-    if not POS_FILE.exists():
-        raise SystemExit("شغّل --calibrate أول")
-    pos = json.loads(POS_FILE.read_text(encoding="utf-8"))
     was = {}
     while True:
         try:
-            st = check_cycle(page, pos, was)
+            st = check_cycle(page, was)
             if st != "ok":
                 print(time.strftime("%H:%M:%S"), "الخريطة ما فتحت:", st, "(قد تحتاج --login)")
         except Exception as e:
@@ -280,7 +300,6 @@ def monitor(page, interval):
 
 def ci_run():
     """تشغيل مرة وحدة على GitHub Actions: جلسة محفوظة + متصفح بدون واجهة."""
-    pos = json.loads(os.environ["POSITIONS"])
     raw = os.environ["WEBOOK_STATE"]
     state = json.loads(STATE_FILE.read_text(encoding="utf-8")) if STATE_FILE.exists() else {}
     was = state.get("was", {})
@@ -290,7 +309,7 @@ def ci_run():
         ctx = make_context(browser, raw)
         page = ctx.new_page()
         try:
-            st = check_cycle(page, pos, was, settle=10000)
+            st = check_cycle(page, was, settle=10000)
         except Exception as e:
             print("خطأ:", e)
             st = "error"
@@ -338,7 +357,6 @@ def main():
     load_env()
     ap = argparse.ArgumentParser()
     ap.add_argument("--login", action="store_true")
-    ap.add_argument("--calibrate", action="store_true")
     ap.add_argument("--export-session", action="store_true")
     ap.add_argument("--import-cookies", action="store_true")
     ap.add_argument("--ci", action="store_true")
@@ -376,8 +394,6 @@ def main():
         elif a.export_session:
             ctx.storage_state(path=str(SESSION_FILE))
             print("تم حفظ الجلسة في", SESSION_FILE, "- سرّي: حطه في GitHub Secret باسم WEBOOK_STATE ولا تشاركه")
-        elif a.calibrate:
-            calibrate(page)
         else:
             monitor(page, a.interval)
         ctx.close()
