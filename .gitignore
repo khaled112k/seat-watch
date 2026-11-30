@@ -1,3 +1,5 @@
 chrome_profile/
 discover/
 *.png
+.env
+positions.json
