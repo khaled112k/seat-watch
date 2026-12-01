@@ -1,252 +1,193 @@
+"""مراقب خريطة ويبوك: يصوّر الخريطة، وإذا تلوّن قسم تراقبه يرسل لك لقطته على تيليجرام.
+
+الملفات (كلها في المستودع):
+  watch_local.py   هذا السكربت (المنطق)
+  sections.txt     الأقسام اللي تراقبها، مفصولة بفاصلة. مثال:  S54,S55
+  sections.json    مواقع الأقسام على الخريطة بالبكسل (تتحدد مرة وحدة من لقطة الخريطة)
+  .github/workflows/watch.yml  التشغيل التلقائي على GitHub
+  .github/workflows/snap.yml   يلتقط لقطة للخريطة ويرسلها لك (للتأكد أو لتحديث المواقع)
+
+الأسرار في GitHub (Settings > Secrets and variables > Actions):
+  TG_TOKEN, TG_CHAT_ID  بيانات بوت تيليجرام ومحادثتك
+  WEBOOK_STATE          كوكيز حسابك (ناتج الأمر --import-cookies)
+
+الأوضاع:
+  --ci              فحص واحد (أو حلقة مستمرة لو LOOP_MINUTES > 0)
+  --snap            لقطة كاملة للخريطة تُرسل لك
+  --test            رسالة تجربة على تيليجرام
+  --import-cookies  يحوّل cookies.json (من Cookie-Editor) إلى session.json
+"""
+import argparse
+import colorsys
 import io
 import json
 import os
 import time
+import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
+
 from PIL import Image, ImageDraw
 from playwright.sync_api import sync_playwright
 
 # ======================================================================
-# إعدادات عامة وهوية موحدة بدون بروكسي
+# 1) الإعدادات: هنا تعدّل
 # ======================================================================
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
-)
+HERE = Path(__file__).resolve().parent
+EVENT_URL = os.environ.get("EVENT_URL") or "https://webook.com/ar/SA/RUH/sports-event/events/rsl-26-27-nassr-vs-al-hilal-m7g1a8l6z5/book"
+VIEWPORT = {"width": 1400, "height": 1400}  # لا تغيّره بدون تحديث sections.json
+SECTIONS_FILE = HERE / "sections.txt"
+POSITIONS_FILE = HERE / "sections.json"
+STATE_FILE = HERE / "state.json"
+SESSION_FILE = HERE / "session.json"
 
-STATE_FILE = Path("state.json")
-LOOP_MINUTES = int(os.getenv("LOOP_MINUTES", "0"))
-INTERVAL_SECONDS = int(os.getenv("INTERVAL_SECONDS", "30"))
-FRAC_MIN = float(os.getenv("FRAC_MIN", "0.15"))
-EVENT_URL = os.getenv("https://webook.com/ar/SA/RUH/sports-event/events/rsl-26-27-nassr-vs-al-hilal-m7g1a8l6z5/book", "")
-CROP = {"left": 120, "top": 120, "right": 120, "bottom": 120, "zoom": 2}
-
-TURNSTILE_HOOK_SCRIPT = """
-(() => {
-    if (window.__turnstileHookInstalled) return;
-    window.__turnstileHookInstalled = true;
-    window.__turnstileCaptured = window.__turnstileCaptured || {
-        sitekey: "",
-        callback: null,
-        expiredCallback: null,
-        errorCallback: null
-    };
-
-    function wrapTurnstileObj(obj) {
-        if (!obj || typeof obj.render !== "function" || obj.render.__wrapped) return;
-        const origRender = obj.render.bind(obj);
-        const wrappedRender = function(container, params) {
-            try {
-                if (params && typeof params === "object") {
-                    if (params.sitekey) {
-                        window.__turnstileCaptured.sitekey = params.sitekey;
-                    }
-                    if (typeof params.callback === "function") {
-                        window.__turnstileCaptured.callback = params.callback;
-                    }
-                    if (typeof params["expired-callback"] === "function") {
-                        window.__turnstileCaptured.expiredCallback = params["expired-callback"];
-                    }
-                    if (typeof params["error-callback"] === "function") {
-                        window.__turnstileCaptured.errorCallback = params["error-callback"];
-                    }
-                }
-            } catch (e) {}
-            return origRender(container, params);
-        };
-        wrappedRender.__wrapped = true;
-        obj.render = wrappedRender;
-    }
-
-    let currentTurnstile = window.turnstile;
-    wrapTurnstileObj(currentTurnstile);
-
-    try {
-        Object.defineProperty(window, "turnstile", {
-            configurable: true,
-            get() {
-                return currentTurnstile;
-            },
-            set(val) {
-                currentTurnstile = val;
-                wrapTurnstileObj(currentTurnstile);
-            }
-        });
-    } catch (e) {}
-})();
-"""
+SAT_MIN = 0.35    # أقل تشبّع لون يعتبر "ملوّن"
+VAL_MIN = 0.25    # أقل سطوع
+FRAC_MIN = 0.12   # أقل نسبة بكسلات ملوّنة داخل القسم لاعتباره متاح
+BOX_W, BOX_H = 16, 12  # نصف عرض/ارتفاع المنطقة المقاسة حول مركز القسم
+CROP = {"left": 130, "right": 70, "top": 130, "bottom": 130, "zoom": 2}  # قص وتكبير صورة التنبيه
+LOOP_MINUTES = int(os.environ.get("LOOP_MINUTES") or 0)         # 0 = فحص واحد
+INTERVAL_SECONDS = int(os.environ.get("INTERVAL_SECONDS") or 60)  # الفاصل بين الفحوصات في الحلقة
 
 
 # ======================================================================
-# 4.5) التعامل مع Cloudflare Turnstile (بعد إغلاق الكوكيز)
+# 2) تيليجرام
 # ======================================================================
-def install_turnstile_hook(page):
-    """يثبّت مراقب turnstile.render لالتقاط sitekey ودالة callback تلقائياً."""
+def tg(method, fields, files=None):
+    """يرسل طلبًا لتيليجرام (نص أو صورة أو ملف) لمحادثتك فقط."""
+    token, chat = os.environ.get("TG_TOKEN"), os.environ.get("TG_CHAT_ID")
+    if not (token and chat):
+        print("(تيليجرام غير مضبوط: TG_TOKEN و TG_CHAT_ID)")
+        return False
+    fields = dict(fields, chat_id=chat)
     try:
-        page.add_init_script(TURNSTILE_HOOK_SCRIPT)
-        page.evaluate(TURNSTILE_HOOK_SCRIPT)
+        if files:
+            boundary = uuid.uuid4().hex
+            body = b""
+            for k, v in fields.items():
+                body += f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+            for k, (name, data) in files.items():
+                body += (f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"; filename="{name}"\r\n'
+                         f'Content-Type: image/png\r\n\r\n').encode() + data + b"\r\n"
+            body += f"--{boundary}--\r\n".encode()
+            req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}", body,
+                                         {"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        else:
+            req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}",
+                                         urllib.parse.urlencode(fields).encode())
+        urllib.request.urlopen(req, timeout=30)
+        return True
     except Exception as e:
-        print(f"[Turnstile] تعذّر تثبيت Hook: {e}")
+        print("فشل إرسال تيليجرام:", e)
+        return False
 
 
-def solve_turnstile_2captcha(api_key: str, page_url: str, site_key: str, user_agent: str) -> str:
-    """يطلب توكن Turnstile بدون بروكسي مع مطابقة User-Agent."""
-    print(f"[Turnstile] إرسال طلب حل الكابتشا... sitekey={site_key[:10]}...")
-    create_payload = json.dumps({
-        "clientKey": api_key,
-        "task": {
-            "type": "TurnstileTaskProxyless",
-            "websiteURL": page_url,
-            "websiteKey": site_key,
-            "userAgent": user_agent,
-        },
-    }).encode("utf-8")
-
-    req = urllib.request.Request(
-        "https://api.2captcha.com/createTask",
-        data=create_payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        create_res = json.loads(resp.read().decode("utf-8"))
-
-    if create_res.get("errorId") != 0:
-        raise RuntimeError(f"فشل إنشاء مهمة 2Captcha: {create_res}")
-
-    task_id = create_res["taskId"]
-    print(f"[Turnstile] تم إنشاء المهمة بنجاح (taskId={task_id})، بانتظار الحل...")
-
-    for attempt in range(1, 25):
-        time.sleep(3)
-        res_payload = json.dumps({"clientKey": api_key, "taskId": task_id}).encode("utf-8")
-        res_req = urllib.request.Request(
-            "https://api.2captcha.com/getTaskResult",
-            data=res_payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(res_req, timeout=30) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
-
-        if result.get("errorId") != 0:
-            raise RuntimeError(f"خطأ أثناء جلب نتيجة 2Captcha: {result}")
-
-        if result.get("status") == "ready":
-            token = result["solution"]["token"]
-            print(f"[Turnstile] تم استلام التوكن بنجاح بعد {attempt * 3} ثانية.")
-            return token
-
-    raise TimeoutError("انتهت مهلة انتظار توكن Turnstile من 2Captcha.")
+def send_alert(text, png):
+    """تنبيه بصورة؛ وإذا فشلت الصورة يرسل النص فقط."""
+    print(text)
+    tg("sendPhoto", {"caption": text}, {"photo": ("alert.png", png)}) or tg("sendMessage", {"text": text})
 
 
-def extract_turnstile_info(page) -> dict:
-    """يستخرج sitekey ووجود callback من turnstile.render أولاً ثم من عناصر الصفحة كاحتياط."""
-    try:
-        info = page.evaluate(
-            """() => {
-                const cap = window.__turnstileCaptured || {};
-                let sitekey = cap.sitekey || "";
-                if (!sitekey) {
-                    const el = document.querySelector('[data-sitekey], .cf-turnstile');
-                    if (el && el.getAttribute('data-sitekey')) {
-                        sitekey = el.getAttribute('data-sitekey');
-                    }
-                }
-                if (!sitekey) {
-                    const iframes = Array.from(document.querySelectorAll('iframe[src*="challenges.cloudflare.com"]'));
-                    for (const f of iframes) {
-                        const m = f.src.match(/0x[0-9A-Za-z_-]{10,}/);
-                        if (m) {
-                            sitekey = m[0];
-                            break;
-                        }
-                    }
-                }
-                return {
-                    sitekey,
-                    hasCallback: typeof cap.callback === "function"
-                };
-            }"""
-        )
-        return info or {"sitekey": "", "hasCallback": False}
-    except Exception:
-        return {"sitekey": "", "hasCallback": False}
-
-
-def apply_turnstile_token(page, token: str) -> dict:
-    """يضع التوكن في cf-turnstile-response ويستدعي callback الملتقط فوراً."""
-    return page.evaluate(
-        """(tok) => {
-            const inputs = document.querySelectorAll(
-                'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
-            );
-            inputs.forEach(inp => {
-                inp.value = tok;
-                inp.dispatchEvent(new Event('input', { bubbles: true }));
-                inp.dispatchEvent(new Event('change', { bubbles: true }));
-            });
-
-            const cap = window.__turnstileCaptured || {};
-            let callbackCalled = false;
-            if (typeof cap.callback === "function") {
-                cap.callback(tok);
-                callbackCalled = true;
-            }
-            return {
-                inputsCount: inputs.length,
-                callbackCalled
-            };
-        }""",
-        token,
-    )
-
-
-def handle_turnstile_if_needed(page, auto_wait_sec=10) -> bool:
-    """
-    ينتظر الفحص التلقائي بعد إغلاق الكوكيز، وإذا لم يكتمل يحل Turnstile عبر 2Captcha
-    ثم يعبّئ cf-turnstile-response ويستدعي callback فوراً.
-    """
-    deadline = time.time() + auto_wait_sec
-    while time.time() < deadline:
+# ======================================================================
+# 3) فتح الخريطة
+# ======================================================================
+def make_context(browser, raw):
+    """سياق متصفح مسجّل الدخول من الكوكيز (يقبل session.json أو تصدير Cookie-Editor مباشرة)."""
+    data = json.loads(raw)
+    items = data.get("cookies", []) if isinstance(data, dict) else data
+    same_site = {"no_restriction": "None", "none": "None", "lax": "Lax", "strict": "Strict"}
+    ctx = browser.new_context(viewport=VIEWPORT, device_scale_factor=1)
+    added = 0
+    for c in items:
         try:
-            body_text = page.locator("body").inner_text(timeout=2000)
+            ss = same_site.get(str(c.get("sameSite", "")).lower(), "Lax")
+            exp = c.get("expires", c.get("expirationDate"))
+            ctx.add_cookies([{
+                "name": str(c["name"]), "value": str(c["value"]), "domain": str(c["domain"]),
+                "path": str(c.get("path") or "/"),
+                "expires": float(exp) if exp not in (None, "", False) and not c.get("session") else -1,
+                "httpOnly": bool(c.get("httpOnly")),
+                "secure": bool(c.get("secure")) or ss == "None",
+                "sameSite": ss,
+            }])
+            added += 1
         except Exception:
-            body_text = ""
+            pass  # كوكي ناقص أو غلط: نتجاوزه
+    print("كوكيز محمّلة:", added, "من", len(items))
+    return ctx
 
-        if "يتم التحقق الآن" not in body_text and "فحص أمني سريع" not in body_text:
-            return True
+
+def dismiss_popups(page):
+    """يقفل نافذة الكوكيز ونافذة شرح اختيار المقعد (الثانية داخل إطار الخريطة)."""
+    for name in ["رفض الكل الغير ضروري", "حسناً", "حسنا"]:
+        for frame in list(page.frames):
+            try:
+                frame.get_by_text(name, exact=True).first.click(timeout=2500)
+                page.wait_for_timeout(1200)
+                break
+            except Exception:
+                pass
+
+
+def find_map_frame(page, timeout=40):
+    """ينتظر إطار الخريطة (seatcloud) ويرجّعه، أو None."""
+    end = time.time() + timeout
+    while time.time() < end:
+        for frame in page.frames:
+            if "seatcloud" in frame.url:
+                return frame
         time.sleep(1)
+    return None
 
-    print("[Turnstile] الفحص التلقائي لم يكتمل، جاري محاولة الحل عبر API...")
-    api_key = os.getenv("CAPTCHA_API_KEY", "").strip()
-    if not api_key:
-        print("[Turnstile] متغير CAPTCHA_API_KEY غير مضبوط.")
-        return False
 
-    info = extract_turnstile_info(page)
-    site_key = info.get("sitekey", "")
-    print(f"[Turnstile] sitekey={site_key[:10] + '...' if site_key else 'غير موجود'} | hasCallback={info.get('hasCallback')}")
-    if not site_key:
-        print("[Turnstile] تعذّر استخراج sitekey من turnstile.render أو الصفحة.")
-        return False
+def open_map(page, settle_ms=6000):
+    """يفتح صفحة الحجز ويجهّز الخريطة للتصوير. يرجّع إطار الخريطة أو None."""
+    page.goto(EVENT_URL, wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_timeout(5000)
+    dismiss_popups(page)
+    frame = find_map_frame(page)
+    page.wait_for_timeout(settle_ms)  # ينتظر رسم الخريطة
+    dismiss_popups(page)              # نافذة الشرح تظهر بعد تحميل الخريطة
+    page.wait_for_timeout(1500)
+    return frame
 
-    try:
-        current_ua = page.evaluate("navigator.userAgent")
-        token = solve_turnstile_2captcha(api_key, page.url, site_key, current_ua)
-        apply_res = apply_turnstile_token(page, token)
-        print(f"[Turnstile] تم الحقن: inputs={apply_res.get('inputsCount')} | callbackCalled={apply_res.get('callbackCalled')}")
 
-        time.sleep(4)
-        body_text = page.locator("body").inner_text(timeout=3000)
-        passed = "يتم التحقق الآن" not in body_text and "فحص أمني سريع" not in body_text
-        print("[Turnstile] نتيجة التحقق بعد استدعاء callback:", "نجح ✅" if passed else "لا يزال معلقاً ❌")
-        return passed
-    except Exception as e:
-        print(f"[Turnstile] فشل الحل أو الحقن: {e}")
-        return False
+def take_screenshot(page):
+    page.mouse.move(2, 2)  # نبعد الماوس حتى لا يلوّن قسمًا بالتحويم
+    page.wait_for_timeout(800)
+    return page.screenshot(scale="css")
+
+
+# ======================================================================
+# 4) قياس الألوان
+# ======================================================================
+def load_positions():
+    return {k.upper(): tuple(v) for k, v in json.loads(POSITIONS_FILE.read_text(encoding="utf-8")).items()}
+
+
+def watched_sections(positions):
+    """الأقسام المراقبة من sections.txt (أو متغير WATCH). الأسماء غير المعروفة تُتجاهل."""
+    raw = os.environ.get("WATCH") or (SECTIONS_FILE.read_text(encoding="utf-8") if SECTIONS_FILE.exists() else "")
+    names = [x.strip().upper() for x in raw.replace("\n", ",").split(",") if x.strip()]
+    known = [n for n in names if n in positions]
+    for n in names:
+        if n not in positions:
+            print("قسم غير معروف (غير موجود في sections.json):", n)
+    return known
+
+
+def colored_fraction(png, x, y):
+    """نسبة البكسلات الملوّنة (تشبّع وسطوع كافيين) داخل مستطيل حول مركز القسم."""
+    img = Image.open(io.BytesIO(png)).convert("RGB")
+    total = colored = 0
+    for i in range(max(0, x - BOX_W), min(img.width, x + BOX_W + 1)):
+        for j in range(max(0, y - BOX_H), min(img.height, y + BOX_H + 1)):
+            r, g, b = img.getpixel((i, j))
+            _, sat, val = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+            total += 1
+            colored += sat >= SAT_MIN and val >= VAL_MIN
+    return colored / max(total, 1)
 
 
 # ======================================================================
@@ -276,21 +217,12 @@ def make_alert_image(png, positions, hot):
 def check_once(page, positions, was, settle_ms=6000):
     """فحص واحد. يرجّع الحالة: ok / login / blocked، ويحدّث was (حالة كل قسم)."""
     frame = open_map(page, settle_ms)
-
-    # يفترض أن إغلاق نافذة الكوكيز يتم قبل أو أثناء هذه الخطوة؛ هنا نتحقق من Turnstile ونتجاوزه إن ظهر
-    if not handle_turnstile_if_needed(page, auto_wait_sec=10):
-        return "blocked"
-
-    if not frame:
-        frame = open_map(page, settle_ms)
-
     if not frame:
         try:
             text = page.locator("body").inner_text(timeout=5000)
         except Exception:
             text = ""
         return "login" if "تسجيل الدخول" in text else "blocked"
-
     png = take_screenshot(page)
     names = watched_sections(positions)
     now = {}
@@ -324,10 +256,7 @@ def run_ci():
     failures = 0
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        # تأكد أن make_context يستخدم USER_AGENT عند إنشاء السياق
         page = make_context(browser, raw).new_page()
-        install_turnstile_hook(page)
-        print("User-Agent الفعلي:", page.evaluate("navigator.userAgent"))
         while True:
             try:
                 new_status = check_once(page, positions, was, settle_ms=10000 if not LOOP_MINUTES else 5000)
@@ -344,7 +273,55 @@ def run_ci():
             time.sleep(INTERVAL_SECONDS)
         browser.close()
     print("انتهى. الحالة:", status)
-```[cite: 1, 2, 3]
 
-### طريقة التحقق قبل الاعتماد
-* **التحقق:** تأكد أن الدوال `make_context`، `open_map`، `take_screenshot`، `watched_sections`، `colored_fraction`، `send_alert`، `load_positions`، و`tg` موجودة ومُعرّفة في ملفك الأساسي، وأن `make_context` يمرر `user_agent=USER_AGENT`، ثم شغّل تجربة قصيرة وراقب مخرجات `[Turnstile]` في السجل[cite: 2, 3].
+
+def run_snap():
+    """يلتقط الخريطة كاملة ويرسلها لك كملف (لمعرفة المواقع أو التأكد أن الخريطة تفتح)."""
+    raw = os.environ["WEBOOK_STATE"]
+    result, png = "error", None
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = make_context(browser, raw).new_page()
+        try:
+            result = "الخريطة فتحت" if open_map(page, settle_ms=12000) else "الخريطة ما فتحت (دخول أو حماية)"
+            png = page.screenshot(scale="css")
+        except Exception as e:
+            print("خطأ:", e)
+        browser.close()
+    print(result)
+    if png:
+        tg("sendDocument", {"caption": f"لقطة الخريطة - {result}"}, {"document": ("map.png", png)})
+    else:
+        tg("sendMessage", {"text": f"فشل التصوير - {result}"})
+
+
+def import_cookies():
+    """يحوّل cookies.json (تصدير Cookie-Editor) إلى session.json؛ محتواه هو السر WEBOOK_STATE."""
+    src = HERE / "cookies.json"
+    if not src.exists():
+        raise SystemExit("ما لقيت cookies.json بجانب السكربت")
+    SESSION_FILE.write_text(json.dumps({"cookies": json.loads(src.read_text(encoding="utf-8"))}), encoding="utf-8")
+    print("تم إنشاء", SESSION_FILE, "- حط محتواه في السر WEBOOK_STATE ثم احذف cookies.json")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ci", action="store_true")
+    ap.add_argument("--snap", action="store_true")
+    ap.add_argument("--test", action="store_true")
+    ap.add_argument("--import-cookies", action="store_true")
+    a = ap.parse_args()
+    if a.test:
+        print("تم" if tg("sendMessage", {"text": "✅ تجربة تنبيه seat-watch"}) else "فشل")
+    elif a.import_cookies:
+        import_cookies()
+    elif a.snap:
+        run_snap()
+    elif a.ci:
+        run_ci()
+    else:
+        ap.print_help()
+
+
+if __name__ == "__main__":
+    main()
