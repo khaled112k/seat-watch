@@ -232,7 +232,7 @@ def check_once(page, positions, was, settle_ms=6000):
         print(time.strftime("%H:%M:%S"), name, "متاح!" if now[name] else "غير متاح", f"(نسبة={frac:.2f})")
     hot = [n for n in names if now[n] and not was.get(n)]  # نزلت الآن (كانت غير متاحة)
     if hot:
-        send_alert(f"🎟 نزلت تذاكر في: {', '.join(hot)}\n{EVENT_URL}", make_alert_image(png, positions, hot))
+        send_alert(f"🎟 نزلت تذاكر في: {', '.join(hot)}\n{EVENT_URL}", make_alert_image(png, positions, [n for n in names if now[n]]))
     was.update(now)
     return "ok"
 
