@@ -126,7 +126,6 @@ def tg(method, fields, files=None):
             req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}",
                                          urllib.parse.urlencode(fields).encode())
         urllib.request.urlopen(req, timeout=30)
-        dump_frames_and_attrs(page, "بعد_20_ثانية")
         return True
     except Exception as e:
         print("فشل إرسال تيليجرام:", e)
@@ -212,47 +211,36 @@ def solve_captcha_2captcha(api_key, page_url, site_key, user_agent, captcha_type
 
 
 def dump_frames_and_attrs(page, tag=""):
-    """يطبع عناوين الإطارات والسمات المرتبطة بالحماية/الكابتشا للتشخيص."""
-    try:
-        frame_urls = [f.url for f in page.frames]
-    except Exception:
-        frame_urls = []
-    attrs_list = []
+    """يطبع بالتحديد الإطار الذي يحتوي على 'فحص أمني سريع' أو مؤشرات التحقق مع رابطه ومحتواه."""
+    markers = ("فحص أمني سريع", "يتم التحقق الآن", "التحقق من أنك إنسان", "حماية حجزمقعدك", "حماية حجزك")
+    matched = []
     for idx, f in enumerate(page.frames):
         try:
-            info = f.evaluate(
-                """() => {
-                    const els = Array.from(document.querySelectorAll(
-                        '[data-sitekey], [sitekey], .cf-turnstile, .g-recaptcha, iframe, input[name*="turnstile"], textarea[name*="recaptcha"]'
-                    ));
-                    const items = els.slice(0, 10).map(el => ({
-                        tag: el.tagName.toLowerCase(),
-                        id: el.id || "",
-                        cls: (typeof el.className === "string" ? el.className : "").slice(0, 60),
-                        dataSitekey: el.getAttribute("data-sitekey") || "",
-                        sitekey: el.getAttribute("sitekey") || "",
-                        src: (el.getAttribute("src") || "").slice(0, 100),
-                        name: el.getAttribute("name") || ""
-                    }));
-                    const cap = window.__turnstileCaptured || {};
-                    return {
-                        url: location.href,
-                        capturedSitekey: cap.sitekey || "",
-                        hasCallback: typeof cap.callback === "function",
-                        items
-                    };
-                }"""
-            )
-            attrs_list.append({"idx": idx, "info": info})
-        except Exception as e:
-            attrs_list.append({"idx": idx, "url": getattr(f, "url", ""), "err": str(e)})
+            txt = f.locator("body").inner_text(timeout=1500)
+        except Exception:
+            txt = ""
+        try:
+            html = f.content()
+        except Exception:
+            html = ""
+        if any(m in txt for m in markers) or any(m in html for m in markers) or "challenges.cloudflare.com" in (f.url or ""):
+            parent_url = f.parent_frame.url if f.parent_frame else None
+            snippet = " | ".join(line.strip() for line in txt.splitlines() if line.strip())[:240]
+            html_clean = " ".join(html.split())[:320]
+            matched.append({
+                "index": idx,
+                "url": f.url,
+                "parent_url": parent_url,
+                "text_snippet": snippet,
+                "html_snippet": html_clean,
+            })
 
-    print(f"=== [{tag}] عدد الإطارات: {len(frame_urls)} ===")
-    for i, u in enumerate(frame_urls):
-        print(f"  Frame[{i}]: {u}")
-    print(f"=== [{tag}] سمات العناصر والإطارات ===")
-    for entry in attrs_list:
-        print(" ", entry)
+    print(f"=== [{tag}] إطارات 'فحص أمني سريع': {len(matched)} ===")
+    if not matched:
+        for idx, f in enumerate(page.frames):
+            print(f"  Frame[{idx}] url={f.url} | parent={f.parent_frame.url if f.parent_frame else None}")
+    for item in matched:
+        print(" ", item)
 
 
 def detect_and_solve_turnstile(page):
