@@ -126,6 +126,7 @@ def tg(method, fields, files=None):
             req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}",
                                          urllib.parse.urlencode(fields).encode())
         urllib.request.urlopen(req, timeout=30)
+        dump_frames_and_attrs(page, "بعد_20_ثانية")
         return True
     except Exception as e:
         print("فشل إرسال تيليجرام:", e)
@@ -208,6 +209,50 @@ def solve_captcha_2captcha(api_key, page_url, site_key, user_agent, captcha_type
             return sol.get("token") or sol.get("gRecaptchaResponse") or ""
 
     raise TimeoutError("انتهت مهلة انتظار الحل من 2Captcha")
+
+
+def dump_frames_and_attrs(page, tag=""):
+    """يطبع عناوين الإطارات والسمات المرتبطة بالحماية/الكابتشا للتشخيص."""
+    try:
+        frame_urls = [f.url for f in page.frames]
+    except Exception:
+        frame_urls = []
+    attrs_list = []
+    for idx, f in enumerate(page.frames):
+        try:
+            info = f.evaluate(
+                """() => {
+                    const els = Array.from(document.querySelectorAll(
+                        '[data-sitekey], [sitekey], .cf-turnstile, .g-recaptcha, iframe, input[name*="turnstile"], textarea[name*="recaptcha"]'
+                    ));
+                    const items = els.slice(0, 10).map(el => ({
+                        tag: el.tagName.toLowerCase(),
+                        id: el.id || "",
+                        cls: (typeof el.className === "string" ? el.className : "").slice(0, 60),
+                        dataSitekey: el.getAttribute("data-sitekey") || "",
+                        sitekey: el.getAttribute("sitekey") || "",
+                        src: (el.getAttribute("src") || "").slice(0, 100),
+                        name: el.getAttribute("name") || ""
+                    }));
+                    const cap = window.__turnstileCaptured || {};
+                    return {
+                        url: location.href,
+                        capturedSitekey: cap.sitekey || "",
+                        hasCallback: typeof cap.callback === "function",
+                        items
+                    };
+                }"""
+            )
+            attrs_list.append({"idx": idx, "info": info})
+        except Exception as e:
+            attrs_list.append({"idx": idx, "url": getattr(f, "url", ""), "err": str(e)})
+
+    print(f"=== [{tag}] عدد الإطارات: {len(frame_urls)} ===")
+    for i, u in enumerate(frame_urls):
+        print(f"  Frame[{i}]: {u}")
+    print(f"=== [{tag}] سمات العناصر والإطارات ===")
+    for entry in attrs_list:
+        print(" ", entry)
 
 
 def detect_and_solve_turnstile(page):
@@ -345,6 +390,8 @@ def detect_and_solve_turnstile(page):
             detect_and_solve_turnstile._logged_missing_key = True
         return False
 
+    dump_frames_and_attrs(page, "قبل_الحل")
+
     try:
         label = "reCAPTCHA" if captcha_type == "recaptcha" else "Turnstile"
         print(f"تم اكتشاف حماية {label} (sitekey={site_key[:10]}..., hasCallback={has_cb})، جاري الحل عبر 2Captcha...")
@@ -388,6 +435,7 @@ def detect_and_solve_turnstile(page):
             )
             print("تم حل Turnstile وحقن التوكن بنجاح.")
 
+        dump_frames_and_attrs(page, "بعد_الحقن_مباشرة")
         print("انتظار 20 ثانية بعد الحقن لمراقبة تحميل الصفحة والخريطة...")
         for _ in range(20):
             for fr in page.frames:
