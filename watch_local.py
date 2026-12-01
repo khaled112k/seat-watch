@@ -377,4 +377,269 @@ def detect_and_solve_turnstile(page):
                     inputs.forEach(inp => {
                         inp.value = tok;
                         inp.dispatchEvent(new Event('input', { bubbles: true }));
-                        inp
+                        inp.dispatchEvent(new Event('change', { bubbles: true }));
+                    });
+                    const cap = window.__turnstileCaptured || {};
+                    if (typeof cap.callback === "function") {
+                        cap.callback(tok);
+                    }
+                }""",
+                token,
+            )
+            print("تم حل Turnstile وحقن التوكن بنجاح.")
+
+        print("انتظار 20 ثانية بعد الحقن لمراقبة تحميل الصفحة والخريطة...")
+        for _ in range(20):
+            for fr in page.frames:
+                if "seatcloud" in fr.url:
+                    print("ظهر إطار الخريطة seatcloud أثناء انتظار الـ 20 ثانية.")
+                    return True
+            page.wait_for_timeout(1000)
+        return True
+    except Exception as e:
+        print("فشل حل الحماية:", e)
+        return False
+
+
+# ======================================================================
+# 3) فتح الخريطة
+# ======================================================================
+def make_context(browser, raw):
+    """سياق متصفح مسجّل الدخول من الكوكيز (يقبل session.json أو تصدير Cookie-Editor مباشرة)."""
+    data = json.loads(raw)
+    items = data.get("cookies", []) if isinstance(data, dict) else data
+    same_site = {"no_restriction": "None", "none": "None", "lax": "Lax", "strict": "Strict"}
+    ctx = browser.new_context(viewport=VIEWPORT, device_scale_factor=1)
+    added = 0
+    for c in items:
+        try:
+            ss = same_site.get(str(c.get("sameSite", "")).lower(), "Lax")
+            exp = c.get("expires", c.get("expirationDate"))
+            ctx.add_cookies([{
+                "name": str(c["name"]), "value": str(c["value"]), "domain": str(c["domain"]),
+                "path": str(c.get("path") or "/"),
+                "expires": float(exp) if exp not in (None, "", False) and not c.get("session") else -1,
+                "httpOnly": bool(c.get("httpOnly")),
+                "secure": bool(c.get("secure")) or ss == "None",
+                "sameSite": ss,
+            }])
+            added += 1
+        except Exception:
+            pass  # كوكي ناقص أو غلط: نتجاوزه
+    print("كوكيز محمّلة:", added, "من", len(items))
+    return ctx
+
+
+def dismiss_popups(page):
+    """يقفل نافذة الكوكيز ونافذة شرح اختيار المقعد (الثانية داخل إطار الخريطة)."""
+    for name in ["رفض الكل الغير ضروري", "حسناً", "حسنا"]:
+        for frame in list(page.frames):
+            try:
+                frame.get_by_text(name, exact=True).first.click(timeout=2500)
+                page.wait_for_timeout(1200)
+                break
+            except Exception:
+                pass
+
+
+def find_map_frame(page, timeout=40):
+    """ينتظر إطار الخريطة (seatcloud) ويرجّعه، وإذا اكتشف حماية أثناء الانتظار يحله."""
+    end = time.time() + timeout
+    captcha_attempted = False
+    while time.time() < end:
+        for frame in page.frames:
+            if "seatcloud" in frame.url:
+                return frame
+        if not captcha_attempted:
+            if detect_and_solve_turnstile(page):
+                captcha_attempted = True
+        time.sleep(1)
+    return None
+
+
+def open_map(page, settle_ms=6000):
+    """يفتح صفحة الحجز ويجهّز الخريطة للتصوير. يرجّع إطار الخريطة أو None."""
+    page.goto(EVENT_URL, wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_timeout(5000)
+    dismiss_popups(page)
+    frame = find_map_frame(page)
+    page.wait_for_timeout(settle_ms)  # ينتظر رسم الخريطة
+    dismiss_popups(page)              # نافذة الشرح تظهر بعد تحميل الخريطة
+    page.wait_for_timeout(1500)
+    return frame
+
+
+def take_screenshot(page):
+    page.mouse.move(2, 2)  # نبعد الماوس حتى لا يلوّن قسمًا بالتحويم
+    page.wait_for_timeout(800)
+    return page.screenshot(scale="css")
+
+
+# ======================================================================
+# 4) قياس الألوان
+# ======================================================================
+def load_positions():
+    return {k.upper(): tuple(v) for k, v in json.loads(POSITIONS_FILE.read_text(encoding="utf-8")).items()}
+
+
+def watched_sections(positions):
+    """الأقسام المراقبة من sections.txt (أو متغير WATCH). الأسماء غير المعروفة تُتجاهل."""
+    raw = os.environ.get("WATCH") or (SECTIONS_FILE.read_text(encoding="utf-8") if SECTIONS_FILE.exists() else "")
+    names = [x.strip().upper() for x in raw.replace("\n", ",").split(",") if x.strip()]
+    known = [n for n in names if n in positions]
+    for n in names:
+        if n not in positions:
+            print("قسم غير معروف (غير موجود في sections.json):", n)
+    return known
+
+
+def colored_fraction(png, x, y):
+    """نسبة البكسلات الملوّنة (تشبّع وسطوع كافيين) داخل مستطيل حول مركز القسم."""
+    img = Image.open(io.BytesIO(png)).convert("RGB")
+    total = colored = 0
+    for i in range(max(0, x - BOX_W), min(img.width, x + BOX_W + 1)):
+        for j in range(max(0, y - BOX_H), min(img.height, y + BOX_H + 1)):
+            r, g, b = img.getpixel((i, j))
+            _, sat, val = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+            total += 1
+            colored += sat >= SAT_MIN and val >= VAL_MIN
+    return colored / max(total, 1)
+
+
+# ======================================================================
+# 5) صورة التنبيه
+# ======================================================================
+def make_alert_image(png, positions, hot):
+    """يرسم إطارًا أحمر حول الأقسام اللي نزلت، ثم يقصّ المنطقة حولها ويكبّرها."""
+    img = Image.open(io.BytesIO(png)).convert("RGB")
+    draw = ImageDraw.Draw(img)
+    for name in hot:
+        x, y = positions[name]
+        draw.rectangle((x - 24, y - 20, x + 24, y + 20), outline=(255, 40, 40), width=3)
+    xs = [positions[n][0] for n in hot]
+    ys = [positions[n][1] for n in hot]
+    box = (max(0, min(xs) - CROP["left"]), max(0, min(ys) - CROP["top"]),
+           min(img.width, max(xs) + CROP["right"]), min(img.height, max(ys) + CROP["bottom"]))
+    crop = img.crop(box)
+    crop = crop.resize((crop.width * CROP["zoom"], crop.height * CROP["zoom"]), Image.LANCZOS)
+    out = io.BytesIO()
+    crop.save(out, "PNG")
+    return out.getvalue()
+
+
+# ======================================================================
+# 6) دورة الفحص
+# ======================================================================
+def check_once(page, positions, was, settle_ms=6000):
+    """فحص واحد. يرجّع الحالة: ok / login / blocked، ويحدّث was (حالة كل قسم)."""
+    frame = open_map(page, settle_ms)
+    if not frame:
+        try:
+            text = page.locator("body").inner_text(timeout=5000)
+        except Exception:
+            text = ""
+        return "login" if "تسجيل الدخول" in text else "blocked"
+    png = take_screenshot(page)
+    names = watched_sections(positions)
+    now = {}
+    for name in names:
+        frac = colored_fraction(png, *positions[name])
+        now[name] = frac >= FRAC_MIN
+        print(time.strftime("%H:%M:%S"), name, "متاح!" if now[name] else "غير متاح", f"(نسبة={frac:.2f})")
+    hot = [n for n in names if now[n] and not was.get(n)]  # نزلت الآن (كانت غير متاحة)
+    if hot:
+        send_alert(f"🎟 نزلت تذاكر في: {', '.join(hot)}\n{EVENT_URL}", make_alert_image(png, positions, [n for n in names if now[n]]))
+    was.update(now)
+    return "ok"
+
+
+STATUS_MESSAGES = {
+    "blocked": "⚠️ ويبوك/Cloudflare منع سيرفر GitHub من فتح الخريطة. المراقبة متوقفة حتى تتحسن الحالة.",
+    "login": "⚠️ الجلسة المحفوظة انتهت. حدّث السر WEBOOK_STATE بكوكيز جديدة.",
+    "error": "⚠️ خطأ أثناء الفحص على GitHub، راجع سجل تشغيل Actions.",
+    "ok": "✅ المراقبة على GitHub رجعت تشتغل.",
+}
+
+
+def run_ci():
+    """تشغيل GitHub: فحص واحد، أو حلقة مستمرة LOOP_MINUTES دقيقة. الحالة تنحفظ في state.json."""
+    raw = os.environ["WEBOOK_STATE"]
+    positions = load_positions()
+    state = json.loads(STATE_FILE.read_text(encoding="utf-8")) if STATE_FILE.exists() else {}
+    was = state.get("was", {})
+    status = state.get("status", "ok")
+    end = time.time() + LOOP_MINUTES * 60
+    failures = 0
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = make_context(browser, raw).new_page()
+        install_turnstile_hook(page)
+        while True:
+            try:
+                new_status = check_once(page, positions, was, settle_ms=10000 if not LOOP_MINUTES else 5000)
+            except Exception as e:
+                print("خطأ:", e)
+                new_status = "error"
+            if new_status != status:  # نبلّغك فقط عند تغيّر الحالة
+                tg("sendMessage", {"text": STATUS_MESSAGES.get(new_status, new_status)})
+                status = new_status
+            STATE_FILE.write_text(json.dumps({"status": status, "was": was}), encoding="utf-8")
+            failures = failures + 1 if new_status != "ok" else 0
+            if time.time() + INTERVAL_SECONDS >= end or failures >= 5:
+                break
+            time.sleep(INTERVAL_SECONDS)
+        browser.close()
+    print("انتهى. الحالة:", status)
+
+
+def run_snap():
+    """يلتقط الخريطة كاملة ويرسلها لك كملف (لمعرفة المواقع أو التأكد أن الخريطة تفتح)."""
+    raw = os.environ["WEBOOK_STATE"]
+    result, png = "error", None
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = make_context(browser, raw).new_page()
+        install_turnstile_hook(page)
+        try:
+            result = "الخريطة فتحت" if open_map(page, settle_ms=12000) else "الخريطة ما فتحت (دخول أو حماية)"
+            png = page.screenshot(scale="css")
+        except Exception as e:
+            print("خطأ:", e)
+        browser.close()
+    print(result)
+    if png:
+        tg("sendDocument", {"caption": f"لقطة الخريطة - {result}"}, {"document": ("map.png", png)})
+    else:
+        tg("sendMessage", {"text": f"فشل التصوير - {result}"})
+
+
+def import_cookies():
+    """يحوّل cookies.json (تصدير Cookie-Editor) إلى session.json؛ محتواه هو السر WEBOOK_STATE."""
+    src = HERE / "cookies.json"
+    if not src.exists():
+        raise SystemExit("ما لقيت cookies.json بجانب السكربت")
+    SESSION_FILE.write_text(json.dumps({"cookies": json.loads(src.read_text(encoding="utf-8"))}), encoding="utf-8")
+    print("تم إنشاء", SESSION_FILE, "- حط محتواه في السر WEBOOK_STATE ثم احذف cookies.json")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ci", action="store_true")
+    ap.add_argument("--snap", action="store_true")
+    ap.add_argument("--test", action="store_true")
+    ap.add_argument("--import-cookies", action="store_true")
+    a = ap.parse_args()
+    if a.test:
+        print("تم" if tg("sendMessage", {"text": "✅ تجربة تنبيه seat-watch"}) else "فشل")
+    elif a.import_cookies:
+        import_cookies()
+    elif a.snap:
+        run_snap()
+    elif a.ci:
+        run_ci()
+    else:
+        ap.print_help()
+
+
+if __name__ == "__main__":
+    main()
