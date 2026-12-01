@@ -58,7 +58,9 @@ TURNSTILE_HOOK_SCRIPT = """
     window.__turnstileHookInstalled = true;
     window.__turnstileCaptured = window.__turnstileCaptured || {
         sitekey: "",
-        callback: null
+        callback: null,
+        expiredCallback: null,
+        errorCallback: null
     };
 
     function wrapTurnstileObj(obj) {
@@ -72,6 +74,14 @@ TURNSTILE_HOOK_SCRIPT = """
                     }
                     if (typeof params.callback === "function") {
                         window.__turnstileCaptured.callback = params.callback;
+                    } else if (typeof params.callback === "string" && typeof window[params.callback] === "function") {
+                        window.__turnstileCaptured.callback = window[params.callback];
+                    }
+                    if (typeof params["expired-callback"] === "function") {
+                        window.__turnstileCaptured.expiredCallback = params["expired-callback"];
+                    }
+                    if (typeof params["error-callback"] === "function") {
+                        window.__turnstileCaptured.errorCallback = params["error-callback"];
                     }
                 }
             } catch (e) {}
@@ -188,7 +198,7 @@ def solve_captcha_2captcha(api_key, page_url, site_key, user_agent, captcha_type
         raise RuntimeError(f"فشل إنشاء مهمة 2Captcha: {create_res}")
 
     task_id = create_res["taskId"]
-    for _ in range(30):
+    for _ in range(40):
         time.sleep(3)
         res_payload = json.dumps({"clientKey": api_key, "taskId": task_id}).encode("utf-8")
         res_req = urllib.request.Request(
@@ -208,6 +218,119 @@ def solve_captcha_2captcha(api_key, page_url, site_key, user_agent, captcha_type
             return sol.get("token") or sol.get("gRecaptchaResponse") or ""
 
     raise TimeoutError("انتهت مهلة انتظار الحل من 2Captcha")
+
+
+def _inject_and_trigger_token(frame, token, captcha_type):
+    """يحقن التوكن عبر native setter ويطلق الأحداث وcallbacks وإرسال النموذج إن وجد."""
+    if captcha_type == "recaptcha":
+        frame.evaluate(
+            """(tok) => {
+                const setNativeVal = (el, val) => {
+                    const proto = el.tagName === 'TEXTAREA'
+                        ? window.HTMLTextAreaElement.prototype
+                        : window.HTMLInputElement.prototype;
+                    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                    if (desc && typeof desc.set === 'function') {
+                        desc.set.call(el, val);
+                    } else {
+                        el.value = val;
+                    }
+                    el.textContent = val;
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                };
+
+                const areas = document.querySelectorAll('textarea[name="g-recaptcha-response"], #g-recaptcha-response');
+                areas.forEach(el => {
+                    el.style.display = "block";
+                    setNativeVal(el, tok);
+                });
+
+                try {
+                    const cfg = window.___grecaptcha_cfg;
+                    if (cfg && cfg.clients) {
+                        const visited = new WeakSet();
+                        const walk = (obj, depth = 0) => {
+                            if (!obj || typeof obj !== 'object' || depth > 5 || visited.has(obj)) return;
+                            visited.add(obj);
+                            if (typeof obj.callback === 'function') {
+                                try { obj.callback(tok); } catch (e) {}
+                            }
+                            Object.values(obj).forEach(v => walk(v, depth + 1));
+                        };
+                        Object.values(cfg.clients).forEach(client => walk(client, 0));
+                    }
+                } catch (e) {}
+
+                const els = document.querySelectorAll('[data-callback]');
+                els.forEach(el => {
+                    const cbName = el.getAttribute('data-callback');
+                    if (cbName && typeof window[cbName] === 'function') {
+                        try { window[cbName](tok); } catch (e) {}
+                    }
+                });
+
+                areas.forEach(el => {
+                    const form = el.closest('form');
+                    if (form) {
+                        try { form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); } catch (e) {}
+                    }
+                });
+            }""",
+            token,
+        )
+    else:
+        frame.evaluate(
+            """(tok) => {
+                const setNativeVal = (el, val) => {
+                    const proto = el.tagName === 'TEXTAREA'
+                        ? window.HTMLTextAreaElement.prototype
+                        : window.HTMLInputElement.prototype;
+                    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                    if (desc && typeof desc.set === 'function') {
+                        desc.set.call(el, val);
+                    } else {
+                        el.value = val;
+                    }
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                };
+
+                const inputs = document.querySelectorAll(
+                    'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
+                );
+                inputs.forEach(inp => setNativeVal(inp, tok));
+
+                const cap = window.__turnstileCaptured || {};
+                if (typeof cap.callback === "function") {
+                    try { cap.callback(tok); } catch (e) {}
+                }
+                const els = document.querySelectorAll('[data-callback]');
+                els.forEach(el => {
+                    const cbName = el.getAttribute('data-callback');
+                    if (cbName && typeof window[cbName] === 'function') {
+                        try { window[cbName](tok); } catch (e) {}
+                    }
+                });
+            }""",
+            token,
+        )
+
+
+def _click_post_captcha_action_if_present(page):
+    """يحاول النقر على زر متابعة/تحقق إذا كان مفعلاً بعد حقن الكابتشا."""
+    labels = ["تحقق", "متابعة", "تأكيد", "Verify", "Continue", "Submit"]
+    for frame in [page.main_frame] + list(page.frames):
+        for lbl in labels:
+            try:
+                btn = frame.get_by_role("button", name=lbl).first
+                if btn.is_visible(timeout=500) and btn.is_enabled(timeout=500):
+                    btn.click(timeout=1500)
+                    page.wait_for_timeout(1500)
+                    return True
+            except Exception:
+                pass
+    return False
 
 
 def detect_and_solve_turnstile(page):
@@ -253,6 +376,7 @@ def detect_and_solve_turnstile(page):
                     const cap = window.__turnstileCaptured || {};
                     let sitekey = "";
                     let ctype = "";
+                    let foundCb = typeof cap.callback === "function";
 
                     if (isTurnstileKey(cap.sitekey)) {
                         sitekey = cap.sitekey.trim();
@@ -295,7 +419,14 @@ def detect_and_solve_turnstile(page):
                         }
                     }
 
-                    return { sitekey, ctype, hasCallback: typeof cap.callback === "function" };
+                    if (!foundCb && ctype === "recaptcha" && window.___grecaptcha_cfg && window.___grecaptcha_cfg.clients) {
+                        try {
+                            const s = JSON.stringify(Object.keys(window.___grecaptcha_cfg.clients));
+                            if (s.length > 2) foundCb = true;
+                        } catch (e) {}
+                    }
+
+                    return { sitekey, ctype, hasCallback: foundCb };
                 }"""
             )
             if info and info.get("sitekey"):
@@ -353,48 +484,36 @@ def detect_and_solve_turnstile(page):
         if not token:
             raise RuntimeError("لم يُرجع 2Captcha توكن صالح")
 
-        if captcha_type == "recaptcha":
-            target_frame.evaluate(
-                """(tok) => {
-                    const areas = document.querySelectorAll('textarea[name="g-recaptcha-response"], #g-recaptcha-response');
-                    areas.forEach(el => {
-                        el.style.display = "block";
-                        el.value = tok;
-                        el.innerHTML = tok;
-                        el.dispatchEvent(new Event('input', { bubbles: true }));
-                        el.dispatchEvent(new Event('change', { bubbles: true }));
-                    });
-                }""",
-                token,
-            )
-            print("تم حل reCAPTCHA وحقن التوكن بنجاح.")
-        else:
-            target_frame.evaluate(
-                """(tok) => {
-                    const inputs = document.querySelectorAll(
-                        'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
-                    );
-                    inputs.forEach(inp => {
-                        inp.value = tok;
-                        inp.dispatchEvent(new Event('input', { bubbles: true }));
-                        inp.dispatchEvent(new Event('change', { bubbles: true }));
-                    });
-                    const cap = window.__turnstileCaptured || {};
-                    if (typeof cap.callback === "function") {
-                        cap.callback(tok);
-                    }
-                }""",
-                token,
-            )
-            print("تم حل Turnstile وحقن التوكن بنجاح.")
+        for f in [target_frame, page.main_frame] + list(page.frames):
+            try:
+                _inject_and_trigger_token(f, token, captcha_type)
+            except Exception:
+                pass
 
-        print("انتظار 20 ثانية بعد الحقن لمراقبة تحميل الصفحة والخريطة...")
-        for _ in range(20):
+        _click_post_captcha_action_if_present(page)
+
+        print(f"تم حقن توكن {label} بنجاح، انتظار ظهور الخريطة seatcloud...")
+        for _ in range(30):
             for fr in page.frames:
                 if "seatcloud" in fr.url:
-                    print("ظهر إطار الخريطة seatcloud أثناء انتظار الـ 20 ثانية.")
+                    print("ظهر إطار الخريطة seatcloud بعد حل الحماية.")
                     return True
             page.wait_for_timeout(1000)
+
+        # محاولة إعادة الحقن مرة أخيرة بعد الانتظار إن لم يختفِ الفحص
+        for f in [target_frame, page.main_frame] + list(page.frames):
+            try:
+                _inject_and_trigger_token(f, token, captcha_type)
+            except Exception:
+                pass
+        _click_post_captcha_action_if_present(page)
+        for _ in range(10):
+            for fr in page.frames:
+                if "seatcloud" in fr.url:
+                    print("ظهر إطار الخريطة seatcloud بعد إعادة التفعيل.")
+                    return True
+            page.wait_for_timeout(1000)
+
         return True
     except Exception as e:
         print("فشل حل الحماية:", e)
@@ -475,17 +594,17 @@ def dismiss_popups(page):
                 pass
 
 
-def find_map_frame(page, timeout=40):
+def find_map_frame(page, timeout=75):
     """ينتظر إطار الخريطة (seatcloud) ويرجّعه، وإذا اكتشف حماية أثناء الانتظار يحله."""
     end = time.time() + timeout
-    captcha_attempted = False
+    captcha_attempts = 0
     while time.time() < end:
         for frame in page.frames:
             if "seatcloud" in frame.url:
                 return frame
-        if not captcha_attempted:
+        if captcha_attempts < 2:
             if detect_and_solve_turnstile(page):
-                captcha_attempted = True
+                captcha_attempts += 1
         time.sleep(1)
     return None
 
@@ -496,6 +615,8 @@ def open_map(page, settle_ms=6000):
     page.wait_for_timeout(5000)
     dismiss_popups(page)
     frame = find_map_frame(page)
+    if not frame:
+        return None
     page.wait_for_timeout(settle_ms)  # ينتظر رسم الخريطة
     dismiss_popups(page)              # نافذة الشرح تظهر بعد تحميل الخريطة
     page.wait_for_timeout(1500)
