@@ -20,7 +20,7 @@ STATE_FILE = Path("state.json")
 LOOP_MINUTES = int(os.getenv("LOOP_MINUTES", "0"))
 INTERVAL_SECONDS = int(os.getenv("INTERVAL_SECONDS", "30"))
 FRAC_MIN = float(os.getenv("FRAC_MIN", "0.15"))
-EVENT_URL = os.getenv("EVENT_URL", "")
+EVENT_URL = os.getenv("https://webook.com/ar/SA/RUH/sports-event/events/rsl-26-27-nassr-vs-al-hilal-m7g1a8l6z5/book", "")
 CROP = {"left": 120, "top": 120, "right": 120, "bottom": 120, "zoom": 2}
 
 TURNSTILE_HOOK_SCRIPT = """
