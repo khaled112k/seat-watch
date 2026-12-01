@@ -555,4 +555,4 @@ def detect_and_solve_turnstile(page):
         for f in [target_frame, page.main_frame] + list(page.frames):
             try:
                 _inject_and_trigger_token(f, token, captcha_type)
-            except Exception
+            except Exception:
