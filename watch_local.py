@@ -10,7 +10,7 @@
 الأسرار في GitHub (Settings > Secrets and variables > Actions):
   TG_TOKEN, TG_CHAT_ID  بيانات بوت تيليجرام ومحادثتك
   WEBOOK_STATE          كوكيز حسابك (ناتج الأمر --import-cookies)
-  CAPTCHA_API_KEY       مفتاح 2Captcha لحل Turnstile تلقائياً عند اكتشافه
+  CAPTCHA_API_KEY       مفتاح 2Captcha لحل Turnstile و reCAPTCHA تلقائياً عند اكتشافه
 
 الأوضاع:
   --ci              فحص واحد (أو حلقة مستمرة لو LOOP_MINUTES > 0)
@@ -139,7 +139,7 @@ def send_alert(text, png):
 
 
 # ======================================================================
-# 2.5) اكتشاف وحل حماية Turnstile عبر 2Captcha في أي وقت تظهر فيه
+# 2.5) اكتشاف وحل Turnstile و reCAPTCHA عبر 2Captcha في أي وقت تظهر فيه
 # ======================================================================
 def install_turnstile_hook(page):
     """يثبّت مراقب turnstile.render لالتقاط sitekey و callback في كل الإطارات."""
@@ -154,16 +154,25 @@ def install_turnstile_hook(page):
             pass
 
 
-def solve_turnstile_2captcha(api_key, page_url, site_key, user_agent):
-    """يطلب توكن Turnstile من 2Captcha ويُرجعه."""
-    create_payload = json.dumps({
-        "clientKey": api_key,
-        "task": {
+def solve_captcha_2captcha(api_key, page_url, site_key, user_agent, captcha_type="turnstile"):
+    """يطلب توكن Turnstile أو reCAPTCHA من 2Captcha ويُرجعه."""
+    if captcha_type == "recaptcha":
+        task = {
+            "type": "RecaptchaV2TaskProxyless",
+            "websiteURL": page_url,
+            "websiteKey": site_key,
+        }
+    else:
+        task = {
             "type": "TurnstileTaskProxyless",
             "websiteURL": page_url,
             "websiteKey": site_key,
             "userAgent": user_agent,
-        },
+        }
+
+    create_payload = json.dumps({
+        "clientKey": api_key,
+        "task": task,
     }).encode("utf-8")
 
     req = urllib.request.Request(
@@ -179,7 +188,7 @@ def solve_turnstile_2captcha(api_key, page_url, site_key, user_agent):
         raise RuntimeError(f"فشل إنشاء مهمة 2Captcha: {create_res}")
 
     task_id = create_res["taskId"]
-    for _ in range(25):
+    for _ in range(30):
         time.sleep(3)
         res_payload = json.dumps({"clientKey": api_key, "taskId": task_id}).encode("utf-8")
         res_req = urllib.request.Request(
@@ -195,13 +204,14 @@ def solve_turnstile_2captcha(api_key, page_url, site_key, user_agent):
             raise RuntimeError(f"خطأ من 2Captcha: {result}")
 
         if result.get("status") == "ready":
-            return result["solution"]["token"]
+            sol = result.get("solution") or {}
+            return sol.get("token") or sol.get("gRecaptchaResponse") or ""
 
-    raise TimeoutError("انتهت مهلة انتظار حل Turnstile من 2Captcha")
+    raise TimeoutError("انتهت مهلة انتظار الحل من 2Captcha")
 
 
 def detect_and_solve_turnstile(page):
-    """يفحص الصفحة وكل الإطارات؛ إذا اكتشف Turnstile يحله فوراً، وإذا لم يكتشف يكمل."""
+    """يفحص الصفحة وكل الإطارات؛ إذا اكتشف Turnstile أو reCAPTCHA يحله فوراً، وإذا لم يكتشف يكمل."""
     challenge_markers = ("يتم التحقق الآن", "فحص أمني سريع", "التحقق من أنك إنسان")
     target_frame = None
 
@@ -211,7 +221,9 @@ def detect_and_solve_turnstile(page):
         except Exception:
             txt = ""
         try:
-            has_widget = frame.locator('iframe[src*="challenges.cloudflare.com"], [data-sitekey], .cf-turnstile').count() > 0
+            has_widget = frame.locator(
+                'iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], [data-sitekey], .cf-turnstile, .g-recaptcha'
+            ).count() > 0
         except Exception:
             has_widget = False
 
@@ -224,10 +236,11 @@ def detect_and_solve_turnstile(page):
 
     api_key = os.environ.get("CAPTCHA_API_KEY", "").strip()
     if not api_key:
-        print("تم اكتشاف حماية Turnstile لكن CAPTCHA_API_KEY غير مضبوط.")
+        print("تم اكتشاف حماية لكن CAPTCHA_API_KEY غير مضبوط.")
         return False
 
     site_key = ""
+    captcha_type = ""
     has_cb = False
 
     # 1) البحث في __turnstileCaptured والسمات والـ iframes داخل الإطارات المتاحة
@@ -235,97 +248,150 @@ def detect_and_solve_turnstile(page):
         try:
             info = f.evaluate(
                 """() => {
+                    const isTurnstileKey = (k) => typeof k === "string" && /^0x[0-9A-Za-z_-]{10,}$/.test(k.trim());
+                    const isRecaptchaKey = (k) => typeof k === "string" && /^6L[0-9A-Za-z_-]{20,}$/.test(k.trim());
                     const cap = window.__turnstileCaptured || {};
-                    let sitekey = cap.sitekey || "";
+                    let sitekey = "";
+                    let ctype = "";
+
+                    if (isTurnstileKey(cap.sitekey)) {
+                        sitekey = cap.sitekey.trim();
+                        ctype = "turnstile";
+                    }
+
                     if (!sitekey) {
-                        const el = document.querySelector('[data-sitekey], [sitekey], .cf-turnstile');
-                        if (el) {
-                            sitekey = el.getAttribute('data-sitekey') || el.getAttribute('sitekey') || "";
+                        const els = Array.from(document.querySelectorAll('[data-sitekey], [sitekey], .cf-turnstile, .g-recaptcha'));
+                        for (const el of els) {
+                            const val = (el.getAttribute('data-sitekey') || el.getAttribute('sitekey') || "").trim();
+                            if (isTurnstileKey(val)) {
+                                sitekey = val;
+                                ctype = "turnstile";
+                                break;
+                            }
+                            if (isRecaptchaKey(val)) {
+                                sitekey = val;
+                                ctype = "recaptcha";
+                                break;
+                            }
                         }
                     }
+
                     if (!sitekey) {
                         const iframes = Array.from(document.querySelectorAll('iframe'));
                         for (const ifr of iframes) {
                             const src = ifr.src || "";
-                            const m = src.match(/0x[0-9A-Za-z_-]{10,}/) || src.match(/[?&](?:sitekey|k)=([0-9A-Za-z_-]{10,})/);
-                            if (m) {
-                                sitekey = m[1] || m[0];
+                            const mTs = src.match(/0x[0-9A-Za-z_-]{10,}/) || src.match(/[?&](?:sitekey|k)=(0x[0-9A-Za-z_-]{10,})/);
+                            if (mTs) {
+                                sitekey = (mTs[1] || mTs[0]).trim();
+                                ctype = "turnstile";
+                                break;
+                            }
+                            const mRc = src.match(/[?&](?:k|sitekey)=(6L[0-9A-Za-z_-]{20,})/);
+                            if (mRc) {
+                                sitekey = mRc[1].trim();
+                                ctype = "recaptcha";
                                 break;
                             }
                         }
                     }
-                    if (!sitekey) {
-                        const scripts = Array.from(document.querySelectorAll('script[src]'));
-                        for (const sc of scripts) {
-                            const m = sc.src.match(/0x[0-9A-Za-z_-]{10,}/);
-                            if (m) {
-                                sitekey = m[0];
-                                break;
-                            }
-                        }
-                    }
-                    return { sitekey, hasCallback: typeof cap.callback === "function" };
+
+                    return { sitekey, ctype, hasCallback: typeof cap.callback === "function" };
                 }"""
             )
             if info and info.get("sitekey"):
                 site_key = info["sitekey"]
+                captcha_type = info.get("ctype") or ("recaptcha" if site_key.startswith("6L") else "turnstile")
                 has_cb = info.get("hasCallback", False)
                 target_frame = f
                 break
         except Exception:
             pass
 
-    # 2) بحث احتياطي في عناوين الإطارات أو محتوى الصفحة عن مفتاح Turnstile (يبدأ عادة بـ 0x4)
+    # 2) بحث احتياطي في عناوين الإطارات أو محتوى الصفحة عن مفتاح 0x... أو 6L...
     if not site_key:
         for f in list(page.frames):
-            m = re.search(r"0x4[0-9A-Za-z_-]{10,}", f.url or "")
-            if m:
-                site_key = m.group(0)
+            m_ts = re.search(r"\b0x[0-9A-Za-z_-]{10,}\b", f.url or "")
+            if m_ts:
+                site_key = m_ts.group(0)
+                captcha_type = "turnstile"
+                target_frame = f.parent_frame or page.main_frame
+                break
+            m_rc = re.search(r"\b6L[0-9A-Za-z_-]{20,}\b", f.url or "")
+            if m_rc:
+                site_key = m_rc.group(0)
+                captcha_type = "recaptcha"
                 target_frame = f.parent_frame or page.main_frame
                 break
 
     if not site_key:
         try:
             html_sample = page.content()
-            candidates = re.findall(r"0x4[0-9A-Za-z_-]{12,}", html_sample)
-            if candidates:
-                site_key = candidates[0]
+            ts_matches = re.findall(r"\b0x[0-9A-Za-z_-]{10,}\b", html_sample)
+            if ts_matches:
+                site_key = ts_matches[0]
+                captcha_type = "turnstile"
+            else:
+                rc_matches = re.findall(r"\b6L[0-9A-Za-z_-]{20,}\b", html_sample)
+                if rc_matches:
+                    site_key = rc_matches[0]
+                    captcha_type = "recaptcha"
         except Exception:
             pass
 
     if not site_key:
         if not getattr(detect_and_solve_turnstile, "_logged_missing_key", False):
             frames_info = [f.url for f in page.frames if f.url]
-            print("تم اكتشاف حماية Turnstile لكن تعذّر استخراج sitekey. الإطارات:", frames_info[:5])
+            print("تم اكتشاف حماية لكن تعذّر استخراج sitekey. الإطارات:", frames_info[:5])
             detect_and_solve_turnstile._logged_missing_key = True
         return False
 
     try:
-        print(f"تم اكتشاف حماية Turnstile (sitekey={site_key[:10]}..., hasCallback={has_cb})، جاري الحل عبر 2Captcha...")
+        label = "reCAPTCHA" if captcha_type == "recaptcha" else "Turnstile"
+        print(f"تم اكتشاف حماية {label} (sitekey={site_key[:10]}..., hasCallback={has_cb})، جاري الحل عبر 2Captcha...")
         ua = page.evaluate("navigator.userAgent")
-        token = solve_turnstile_2captcha(api_key, page.url, site_key, ua)
-        target_frame.evaluate(
-            """(tok) => {
-                const inputs = document.querySelectorAll(
-                    'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
-                );
-                inputs.forEach(inp => {
-                    inp.value = tok;
-                    inp.dispatchEvent(new Event('input', { bubbles: true }));
-                    inp.dispatchEvent(new Event('change', { bubbles: true }));
-                });
-                const cap = window.__turnstileCaptured || {};
-                if (typeof cap.callback === "function") {
-                    cap.callback(tok);
-                }
-            }""",
-            token,
-        )
-        print("تم حل Turnstile وحقن التوكن بنجاح.")
+        token = solve_captcha_2captcha(api_key, page.url, site_key, ua, captcha_type=captcha_type)
+        if not token:
+            raise RuntimeError("لم يُرجع 2Captcha توكن صالح")
+
+        if captcha_type == "recaptcha":
+            target_frame.evaluate(
+                """(tok) => {
+                    const areas = document.querySelectorAll('textarea[name="g-recaptcha-response"], #g-recaptcha-response');
+                    areas.forEach(el => {
+                        el.style.display = "block";
+                        el.value = tok;
+                        el.innerHTML = tok;
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                    });
+                }""",
+                token,
+            )
+            print("تم حل reCAPTCHA وحقن التوكن بنجاح.")
+        else:
+            target_frame.evaluate(
+                """(tok) => {
+                    const inputs = document.querySelectorAll(
+                        'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
+                    );
+                    inputs.forEach(inp => {
+                        inp.value = tok;
+                        inp.dispatchEvent(new Event('input', { bubbles: true }));
+                        inp.dispatchEvent(new Event('change', { bubbles: true }));
+                    });
+                    const cap = window.__turnstileCaptured || {};
+                    if (typeof cap.callback === "function") {
+                        cap.callback(tok);
+                    }
+                }""",
+                token,
+            )
+            print("تم حل Turnstile وحقن التوكن بنجاح.")
+
         page.wait_for_timeout(4000)
         return True
     except Exception as e:
-        print("فشل حل Turnstile:", e)
+        print("فشل حل الحماية:", e)
         return False
 
 
@@ -371,7 +437,7 @@ def dismiss_popups(page):
 
 
 def find_map_frame(page, timeout=40):
-    """ينتظر إطار الخريطة (seatcloud) ويرجّعه، وإذا اكتشف Turnstile أثناء الانتظار يحله."""
+    """ينتظر إطار الخريطة (seatcloud) ويرجّعه، وإذا اكتشف حماية أثناء الانتظار يحله."""
     end = time.time() + timeout
     captcha_attempted = False
     while time.time() < end:
