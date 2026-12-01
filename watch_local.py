@@ -210,39 +210,6 @@ def solve_captcha_2captcha(api_key, page_url, site_key, user_agent, captcha_type
     raise TimeoutError("انتهت مهلة انتظار الحل من 2Captcha")
 
 
-def dump_frames_and_attrs(page, tag=""):
-    """يطبع بالتحديد الإطار الذي يحتوي على 'فحص أمني سريع' أو مؤشرات التحقق مع رابطه ومحتواه."""
-    markers = ("فحص أمني سريع", "يتم التحقق الآن", "التحقق من أنك إنسان", "حماية حجزمقعدك", "حماية حجزك")
-    matched = []
-    for idx, f in enumerate(page.frames):
-        try:
-            txt = f.locator("body").inner_text(timeout=1500)
-        except Exception:
-            txt = ""
-        try:
-            html = f.content()
-        except Exception:
-            html = ""
-        if any(m in txt for m in markers) or any(m in html for m in markers) or "challenges.cloudflare.com" in (f.url or ""):
-            parent_url = f.parent_frame.url if f.parent_frame else None
-            snippet = " | ".join(line.strip() for line in txt.splitlines() if line.strip())[:240]
-            html_clean = " ".join(html.split())[:320]
-            matched.append({
-                "index": idx,
-                "url": f.url,
-                "parent_url": parent_url,
-                "text_snippet": snippet,
-                "html_snippet": html_clean,
-            })
-
-    print(f"=== [{tag}] إطارات 'فحص أمني سريع': {len(matched)} ===")
-    if not matched:
-        for idx, f in enumerate(page.frames):
-            print(f"  Frame[{idx}] url={f.url} | parent={f.parent_frame.url if f.parent_frame else None}")
-    for item in matched:
-        print(" ", item)
-
-
 def detect_and_solve_turnstile(page):
     """يفحص الصفحة وكل الإطارات؛ إذا اكتشف Turnstile أو reCAPTCHA يحله فوراً، وإذا لم يكتشف يكمل."""
     challenge_markers = ("يتم التحقق الآن", "فحص أمني سريع", "التحقق من أنك إنسان")
@@ -378,8 +345,6 @@ def detect_and_solve_turnstile(page):
             detect_and_solve_turnstile._logged_missing_key = True
         return False
 
-    dump_frames_and_attrs(page, "قبل_الحل")
-
     try:
         label = "reCAPTCHA" if captcha_type == "recaptcha" else "Turnstile"
         print(f"تم اكتشاف حماية {label} (sitekey={site_key[:10]}..., hasCallback={has_cb})، جاري الحل عبر 2Captcha...")
@@ -423,7 +388,6 @@ def detect_and_solve_turnstile(page):
             )
             print("تم حل Turnstile وحقن التوكن بنجاح.")
 
-        dump_frames_and_attrs(page, "بعد_الحقن_مباشرة")
         print("انتظار 20 ثانية بعد الحقن لمراقبة تحميل الصفحة والخريطة...")
         for _ in range(20):
             for fr in page.frames:
@@ -440,12 +404,45 @@ def detect_and_solve_turnstile(page):
 # ======================================================================
 # 3) فتح الخريطة
 # ======================================================================
+def get_playwright_proxy():
+    """يبني إعداد البروكسي السكني لـ Playwright من متغيرات البيئة (يدعم IPRoyal وغيرها)."""
+    server = (os.environ.get("PROXY_SERVER") or os.environ.get("IPROYAL_PROXY") or "").strip()
+    if not server:
+        return None
+    if not server.startswith(("http://", "https://", "socks5://", "socks5h://")):
+        server = f"http://{server}"
+
+    parsed = urllib.parse.urlparse(server)
+    username = (os.environ.get("PROXY_USERNAME") or os.environ.get("IPROYAL_USERNAME") or "").strip()
+    password = (os.environ.get("PROXY_PASSWORD") or os.environ.get("IPROYAL_PASSWORD") or "").strip()
+
+    if parsed.username and not username:
+        username = urllib.parse.unquote(parsed.username)
+    if parsed.password and not password:
+        password = urllib.parse.unquote(parsed.password)
+
+    if parsed.hostname and parsed.port:
+        clean_server = f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}"
+    else:
+        clean_server = server
+
+    cfg = {"server": clean_server}
+    if username:
+        cfg["username"] = username
+    if password:
+        cfg["password"] = password
+    return cfg
+
+
 def make_context(browser, raw):
     """سياق متصفح مسجّل الدخول من الكوكيز (يقبل session.json أو تصدير Cookie-Editor مباشرة)."""
     data = json.loads(raw)
     items = data.get("cookies", []) if isinstance(data, dict) else data
     same_site = {"no_restriction": "None", "none": "None", "lax": "Lax", "strict": "Strict"}
-    ctx = browser.new_context(viewport=VIEWPORT, device_scale_factor=1)
+    proxy_cfg = get_playwright_proxy()
+    if proxy_cfg:
+        print(f"استخدام بروكسي: {proxy_cfg['server']} (مستخدم={'نعم' if proxy_cfg.get('username') else 'لا'})")
+    ctx = browser.new_context(viewport=VIEWPORT, device_scale_factor=1, proxy=proxy_cfg)
     added = 0
     for c in items:
         try:
