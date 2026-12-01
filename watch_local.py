@@ -10,6 +10,7 @@
 الأسرار في GitHub (Settings > Secrets and variables > Actions):
   TG_TOKEN, TG_CHAT_ID  بيانات بوت تيليجرام ومحادثتك
   WEBOOK_STATE          كوكيز حسابك (ناتج الأمر --import-cookies)
+  CAPTCHA_API_KEY       مفتاح 2Captcha لحل Turnstile تلقائياً عند اكتشافه
 
 الأوضاع:
   --ci              فحص واحد (أو حلقة مستمرة لو LOOP_MINUTES > 0)
@@ -50,6 +51,53 @@ CROP = {"left": 130, "right": 70, "top": 130, "bottom": 130, "zoom": 2}  # قص 
 LOOP_MINUTES = int(os.environ.get("LOOP_MINUTES") or 0)         # 0 = فحص واحد
 INTERVAL_SECONDS = int(os.environ.get("INTERVAL_SECONDS") or 60)  # الفاصل بين الفحوصات في الحلقة
 
+TURNSTILE_HOOK_SCRIPT = """
+(() => {
+    if (window.__turnstileHookInstalled) return;
+    window.__turnstileHookInstalled = true;
+    window.__turnstileCaptured = window.__turnstileCaptured || {
+        sitekey: "",
+        callback: null
+    };
+
+    function wrapTurnstileObj(obj) {
+        if (!obj || typeof obj.render !== "function" || obj.render.__wrapped) return;
+        const origRender = obj.render.bind(obj);
+        const wrappedRender = function(container, params) {
+            try {
+                if (params && typeof params === "object") {
+                    if (params.sitekey) {
+                        window.__turnstileCaptured.sitekey = params.sitekey;
+                    }
+                    if (typeof params.callback === "function") {
+                        window.__turnstileCaptured.callback = params.callback;
+                    }
+                }
+            } catch (e) {}
+            return origRender(container, params);
+        };
+        wrappedRender.__wrapped = true;
+        obj.render = wrappedRender;
+    }
+
+    let currentTurnstile = window.turnstile;
+    wrapTurnstileObj(currentTurnstile);
+
+    try {
+        Object.defineProperty(window, "turnstile", {
+            configurable: true,
+            get() {
+                return currentTurnstile;
+            },
+            set(val) {
+                currentTurnstile = val;
+                wrapTurnstileObj(currentTurnstile);
+            }
+        });
+    } catch (e) {}
+})();
+"""
+
 
 # ======================================================================
 # 2) تيليجرام
@@ -87,6 +135,169 @@ def send_alert(text, png):
     """تنبيه بصورة؛ وإذا فشلت الصورة يرسل النص فقط."""
     print(text)
     tg("sendPhoto", {"caption": text}, {"photo": ("alert.png", png)}) or tg("sendMessage", {"text": text})
+
+
+# ======================================================================
+# 2.5) اكتشاف وحل حماية Turnstile عبر 2Captcha في أي وقت تظهر فيه
+# ======================================================================
+def install_turnstile_hook(page):
+    """يثبّت مراقب turnstile.render لالتقاط sitekey و callback في كل الإطارات."""
+    try:
+        page.add_init_script(TURNSTILE_HOOK_SCRIPT)
+    except Exception:
+        pass
+    for frame in page.frames:
+        try:
+            frame.evaluate(TURNSTILE_HOOK_SCRIPT)
+        except Exception:
+            pass
+
+
+def solve_turnstile_2captcha(api_key, page_url, site_key, user_agent):
+    """يطلب توكن Turnstile من 2Captcha ويُرجعه."""
+    create_payload = json.dumps({
+        "clientKey": api_key,
+        "task": {
+            "type": "TurnstileTaskProxyless",
+            "websiteURL": page_url,
+            "websiteKey": site_key,
+            "userAgent": user_agent,
+        },
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        "https://api.2captcha.com/createTask",
+        data=create_payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        create_res = json.loads(resp.read().decode("utf-8"))
+
+    if create_res.get("errorId") != 0:
+        raise RuntimeError(f"فشل إنشاء مهمة 2Captcha: {create_res}")
+
+    task_id = create_res["taskId"]
+    for _ in range(25):
+        time.sleep(3)
+        res_payload = json.dumps({"clientKey": api_key, "taskId": task_id}).encode("utf-8")
+        res_req = urllib.request.Request(
+            "https://api.2captcha.com/getTaskResult",
+            data=res_payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(res_req, timeout=30) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+
+        if result.get("errorId") != 0:
+            raise RuntimeError(f"خطأ من 2Captcha: {result}")
+
+        if result.get("status") == "ready":
+            return result["solution"]["token"]
+
+    raise TimeoutError("انتهت مهلة انتظار حل Turnstile من 2Captcha")
+
+
+def detect_and_solve_turnstile(page):
+    """يفحص الصفحة وكل الإطارات؛ إذا اكتشف Turnstile يحله فوراً، وإذا لم يكتشف يكمل."""
+    challenge_markers = ("يتم التحقق الآن", "فحص أمني سريع", "التحقق من أنك إنسان")
+    target_frame = None
+
+    for frame in list(page.frames):
+        try:
+            txt = frame.locator("body").inner_text(timeout=1000)
+        except Exception:
+            txt = ""
+        try:
+            has_widget = frame.locator('iframe[src*="challenges.cloudflare.com"], [data-sitekey], .cf-turnstile').count() > 0
+        except Exception:
+            has_widget = False
+
+        if any(m in txt for m in challenge_markers) or has_widget or "challenges.cloudflare.com" in frame.url:
+            target_frame = frame if "challenges.cloudflare.com" not in frame.url else (frame.parent_frame or page.main_frame)
+            break
+
+    if not target_frame:
+        return False  # لا توجد حماية الآن
+
+    api_key = os.environ.get("CAPTCHA_API_KEY", "").strip()
+    if not api_key:
+        print("تم اكتشاف حماية Turnstile لكن CAPTCHA_API_KEY غير مضبوط.")
+        return False
+
+    # استخراج sitekey من الإطار المستهدف أو الصفحة الرئيسية
+    site_key = ""
+    has_cb = False
+    for f in [target_frame, page.main_frame]:
+        try:
+            info = f.evaluate(
+                """() => {
+                    const cap = window.__turnstileCaptured || {};
+                    let sitekey = cap.sitekey || "";
+                    if (!sitekey) {
+                        const el = document.querySelector('[data-sitekey], .cf-turnstile');
+                        if (el && el.getAttribute('data-sitekey')) sitekey = el.getAttribute('data-sitekey');
+                    }
+                    if (!sitekey) {
+                        const iframes = Array.from(document.querySelectorAll('iframe[src*="challenges.cloudflare.com"]'));
+                        for (const ifr of iframes) {
+                            const m = ifr.src.match(/0x[0-9A-Za-z_-]{10,}/);
+                            if (m) { sitekey = m[0]; break; }
+                        }
+                    }
+                    return { sitekey, hasCallback: typeof cap.callback === "function" };
+                }"""
+            )
+            if info and info.get("sitekey"):
+                site_key = info["sitekey"]
+                has_cb = info.get("hasCallback", False)
+                target_frame = f
+                break
+        except Exception:
+            pass
+
+    if not site_key:
+        for f in page.frames:
+            if "challenges.cloudflare.com" in f.url:
+                import re
+                m = re.search(r"0x[0-9A-Za-z_-]{10,}", f.url)
+                if m:
+                    site_key = m.group(0)
+                    target_frame = f.parent_frame or page.main_frame
+                    break
+
+    if not site_key:
+        print("تم اكتشاف حماية Turnstile لكن تعذّر استخراج sitekey.")
+        return False
+
+    try:
+        print(f"تم اكتشاف حماية Turnstile (sitekey={site_key[:10]}..., hasCallback={has_cb})، جاري الحل عبر 2Captcha...")
+        ua = page.evaluate("navigator.userAgent")
+        token = solve_turnstile_2captcha(api_key, page.url, site_key, ua)
+        target_frame.evaluate(
+            """(tok) => {
+                const inputs = document.querySelectorAll(
+                    'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
+                );
+                inputs.forEach(inp => {
+                    inp.value = tok;
+                    inp.dispatchEvent(new Event('input', { bubbles: true }));
+                    inp.dispatchEvent(new Event('change', { bubbles: true }));
+                });
+                const cap = window.__turnstileCaptured || {};
+                if (typeof cap.callback === "function") {
+                    cap.callback(tok);
+                }
+            }""",
+            token,
+        )
+        print("تم حل Turnstile وحقن التوكن بنجاح.")
+        page.wait_for_timeout(4000)
+        return True
+    except Exception as e:
+        print("فشل حل Turnstile:", e)
+        return False
 
 
 # ======================================================================
@@ -131,12 +342,16 @@ def dismiss_popups(page):
 
 
 def find_map_frame(page, timeout=40):
-    """ينتظر إطار الخريطة (seatcloud) ويرجّعه، أو None."""
+    """ينتظر إطار الخريطة (seatcloud) ويرجّعه، وإذا اكتشف Turnstile أثناء الانتظار يحله."""
     end = time.time() + timeout
+    captcha_attempted = False
     while time.time() < end:
         for frame in page.frames:
             if "seatcloud" in frame.url:
                 return frame
+        if not captcha_attempted:
+            if detect_and_solve_turnstile(page):
+                captcha_attempted = True
         time.sleep(1)
     return None
 
@@ -257,6 +472,7 @@ def run_ci():
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = make_context(browser, raw).new_page()
+        install_turnstile_hook(page)
         while True:
             try:
                 new_status = check_once(page, positions, was, settle_ms=10000 if not LOOP_MINUTES else 5000)
@@ -282,6 +498,7 @@ def run_snap():
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = make_context(browser, raw).new_page()
+        install_turnstile_hook(page)
         try:
             result = "الخريطة فتحت" if open_map(page, settle_ms=12000) else "الخريطة ما فتحت (دخول أو حماية)"
             png = page.screenshot(scale="css")
