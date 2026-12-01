@@ -198,15 +198,21 @@ def colored_frac(png, x, y, w=16, h=12):
 
 
 def annotate(png, names, hot):
+    """يقصّ المنطقة حول الأقسام اللي نزلت، يكبّرها، ويحط إطار أحمر عليها."""
     from PIL import ImageDraw
     img = Image.open(io.BytesIO(png)).convert("RGB")
     d = ImageDraw.Draw(img)
-    for n in names:
+    for n in hot:
         x, y = SEC_POS[n]
-        col = (255, 40, 40) if n in hot else (255, 255, 255)
-        d.rectangle((x - 24, y - 20, x + 24, y + 20), outline=col, width=3 if n in hot else 1)
+        d.rectangle((x - 24, y - 20, x + 24, y + 20), outline=(255, 40, 40), width=3)
+    xs = [SEC_POS[n][0] for n in hot]
+    ys = [SEC_POS[n][1] for n in hot]
+    left, right = max(0, min(xs) - 130), min(img.width, max(xs) + 70)
+    top, bottom = max(0, min(ys) - 130), min(img.height, max(ys) + 130)
+    crop = img.crop((left, top, right, bottom))
+    crop = crop.resize((crop.width * 2, crop.height * 2), Image.LANCZOS)
     out = io.BytesIO()
-    img.save(out, "PNG")
+    crop.save(out, "PNG")
     return out.getvalue()
 
 
