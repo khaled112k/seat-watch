@@ -1,7 +1,7 @@
 name: seat-watch
 on:
   schedule:
-    - cron: "*/10 * * * *"   # كل 10 دقايق (دقايق Actions المجانية محدودة، لا تقللها)
+    - cron: "*/10 * * * *"   # كل 10 دقايق (دقائق Actions المجانية محدودة)
   workflow_dispatch:
 concurrency:
   group: seat-watch
@@ -26,7 +26,7 @@ jobs:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           WEBOOK_STATE: ${{ secrets.WEBOOK_STATE }}
-          PROXY_URL: ${{ secrets.PROXY_URL }}
+          LOOP_MINUTES: "0"   # 0 = فحص واحد لكل تشغيل
       - uses: actions/cache/save@v4
         if: always()
         with:
