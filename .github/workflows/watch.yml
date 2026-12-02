@@ -30,7 +30,7 @@ jobs:
           TARGET_URL: ${{ secrets.TARGET_URL }}
           TG_TOKEN:   ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          WEBOOK_STATE: state.json
+          WEBOOK_STATE: ${{ secrets.WEBOOK_STATE }}
         run: python watch_visual.py
 
       - name: حفظ الحالة المحدّثة
