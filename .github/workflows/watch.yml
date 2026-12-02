@@ -1,38 +1,42 @@
-name: seat-watch
+name: Visual Seat Watch
+
 on:
   schedule:
-    - cron: "*/10 * * * *"   # كل 10 دقايق (دقائق Actions المجانية محدودة)
+    - cron: "*/5 * * * *"   # كل 5 دقائق
   workflow_dispatch:
-concurrency:
-  group: seat-watch
-  cancel-in-progress: false
+
 jobs:
-  check:
+  watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - run: pip install playwright pillow && playwright install --with-deps chromium
-      - uses: actions/cache/restore@v4
-        with:
-          path: state.json
-          key: seat-state-${{ github.run_id }}
-          restore-keys: seat-state-
-      - run: python watch_local.py --ci
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: تثبيت المكتبات
+        run: |
+          pip install playwright requests pillow
+          python -m playwright install --with-deps chromium
+
+      - name: استرجاع جلسة ويبوك
+        run: echo '${{ secrets.WEBOOK_STATE_JSON }}' > state.json
+
+      - name: تشغيل المراقبة
         env:
-          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TARGET_URL: ${{ secrets.TARGET_URL }}
+          TG_TOKEN:   ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          WEBOOK_STATE: ${{ secrets.WEBOOK_STATE }}
-          CAPTCHA_API_KEY: ${{ secrets.CAPTCHA_API_KEY }}
-          PROXY_SERVER: ${{ secrets.PROXY_SERVER }}
-          PROXY_USERNAME: ${{ secrets.PROXY_USERNAME }}
-          PROXY_PASSWORD: ${{ secrets.PROXY_PASSWORD }}
-          LOOP_MINUTES: "0"   # 0 = فحص واحد لكل تشغيل
-      - uses: actions/cache/save@v4
-        if: always()
+          WEBOOK_STATE: state.json
+        run: python watch_visual.py
+
+      - name: حفظ الحالة المحدّثة
+        uses: actions/upload-artifact@v4
         with:
-          path: state.json
-          key: seat-state-${{ github.run_id }}
+          name: state-snapshot
+          path: |
+            regions_state.json
+            last_full_map.png
