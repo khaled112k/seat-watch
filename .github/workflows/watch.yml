@@ -26,7 +26,7 @@ jobs:
           TARGET_URL:       ${{ secrets.TARGET_URL }}
           CAPTCHA_API_KEY:  ${{ secrets.CAPTCHA_API_KEY }}
           TG_TOKEN:         ${{ secrets.TG_TOKEN }}
-          TG_CHAT:          ${{ secrets.TG_CHAT }}
+          TG_CHAT:          ${{ secrets.TG_CHAT_ID }}
         run: python watch.py
 
       - name: Persist state
