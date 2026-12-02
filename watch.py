@@ -10,7 +10,7 @@ from playwright.sync_api import sync_playwright
 TARGET_URL   = "https://webook.com/ar/sa/ruh/sports-event/events/rsl-26-27-nassr-vs-al-qadsiah-d5g4z7t2/book"
 API_KEY      = os.environ.get("CAPTCHA_API_KEY", "").strip()
 TG_TOKEN     = os.environ.get("TG_TOKEN", "").strip()
-TG_CHAT      = os.environ.get("TG_CHAT", "").strip()
+TG_CHAT      = os.environ.get("TG_CHAT_ID", "").strip()
 REGIONS_FILE = "regions.json"
 STATE_FILE   = "regions_state.json"
 DIFF_THRESHOLD = 1200   # حساسية الفرق البصري (كلما قل، زادت الحساسية)
