@@ -1,320 +1,164 @@
-"""مراقب خريطة ويبوك: يصوّر الخريطة، وإذا تلوّن قسم تراقبه يرسل لك لقطته على تيليجرام.
-
-الملفات (كلها في المستودع):
-  watch_local.py   هذا السكربت (المنطق)
-  sections.txt     الأقسام اللي تراقبها، مفصولة بفاصلة. مثال:  S54,S55
-  sections.json    مواقع الأقسام على الخريطة بالبكسل (تتحدد مرة وحدة من لقطة الخريطة)
-  .github/workflows/watch.yml  التشغيل التلقائي على GitHub
-  .github/workflows/snap.yml   يلتقط لقطة للخريطة ويرسلها لك (للتأكد أو لتحديث المواقع)
-
-الأسرار في GitHub (Settings > Secrets and variables > Actions):
-  TG_TOKEN, TG_CHAT_ID  بيانات بوت تيليجرام ومحادثتك
-  WEBOOK_STATE          كوكيز حسابك (ناتج الأمر --import-cookies)
-  CAPTCHA_API_KEY       مفتاح 2Captcha لحل Turnstile و reCAPTCHA تلقائياً عند اكتشافه
-
-الأوضاع:
-  --ci              فحص واحد (أو حلقة مستمرة لو LOOP_MINUTES > 0)
-  --snap            لقطة كاملة للخريطة تُرسل لك
-  --test            رسالة تجربة على تيليجرام
-  --import-cookies  يحوّل cookies.json (من Cookie-Editor) إلى session.json
-"""
-import argparse
-import colorsys
-import io
+import asyncio
 import json
 import os
-import re
-import time
-import urllib.parse
-import urllib.request
-import uuid
+import io
+import hashlib
 from pathlib import Path
 
-from PIL import Image, ImageDraw
-from playwright.sync_api import sync_playwright
+import requests
+from PIL import Image, ImageChops, ImageStat
+from playwright.async_api import async_playwright
 
-# ======================================================================
-# 1) الإعدادات: هنا تعدّل
-# ======================================================================
-HERE = Path(__file__).resolve().parent
-EVENT_URL = os.environ.get("EVENT_URL") or "https://webook.com/ar/SA/RUH/sports-event/events/rsl-26-27-nassr-vs-al-hilal-m7g1a8l6z5/book"
-VIEWPORT = {"width": 1400, "height": 1400}  # لا تغيّره بدون تحديث sections.json
-SECTIONS_FILE = HERE / "sections.txt"
-POSITIONS_FILE = HERE / "sections.json"
-STATE_FILE = HERE / "state.json"
-SESSION_FILE = HERE / "session.json"
+# ===== الإعدادات من متغيرات البيئة (GitHub Secrets) =====
+TARGET_URL  = os.environ["TARGET_URL"]
+TG_TOKEN    = os.environ["TG_TOKEN"]
+TG_CHAT_ID  = os.environ["TG_CHAT_ID"]
+STATE_FILE  = os.environ.get("WEBOOK_STATE", "state.json")  # كوكيز الجلسة
 
-SAT_MIN = 0.35    # أقل تشبّع لون يعتبر "ملوّن"
-VAL_MIN = 0.25    # أقل سطوع
-FRAC_MIN = 0.12   # أقل نسبة بكسلات ملوّنة داخل القسم لاعتباره متاح
-BOX_W, BOX_H = 16, 12  # نصف عرض/ارتفاع المنطقة المقاسة حول مركز القسم
-CROP = {"left": 130, "right": 70, "top": 130, "bottom": 130, "zoom": 2}  # قص وتكبير صورة التنبيه
-LOOP_MINUTES = int(os.environ.get("LOOP_MINUTES") or 0)         # 0 = فحص واحد
-INTERVAL_SECONDS = int(os.environ.get("INTERVAL_SECONDS") or 60)  # الفاصل بين الفحوصات في الحلقة
-
-TURNSTILE_HOOK_SCRIPT = """
-(() => {
-    if (window.__turnstileHookInstalled) return;
-    window.__turnstileHookInstalled = true;
-    window.__turnstileCaptured = window.__turnstileCaptured || {
-        sitekey: "",
-        callback: null,
-        expiredCallback: null,
-        errorCallback: null
-    };
-
-    function wrapTurnstileObj(obj) {
-        if (!obj || typeof obj.render !== "function" || obj.render.__wrapped) return;
-        const origRender = obj.render.bind(obj);
-        const wrappedRender = function(container, params) {
-            try {
-                if (params && typeof params === "object") {
-                    if (params.sitekey) {
-                        window.__turnstileCaptured.sitekey = params.sitekey;
-                    }
-                    if (typeof params.callback === "function") {
-                        window.__turnstileCaptured.callback = params.callback;
-                    } else if (typeof params.callback === "string" && typeof window[params.callback] === "function") {
-                        window.__turnstileCaptured.callback = window[params.callback];
-                    }
-                    if (typeof params["expired-callback"] === "function") {
-                        window.__turnstileCaptured.expiredCallback = params["expired-callback"];
-                    }
-                    if (typeof params["error-callback"] === "function") {
-                        window.__turnstileCaptured.errorCallback = params["error-callback"];
-                    }
-                }
-            } catch (e) {}
-            return origRender(container, params);
-        };
-        wrappedRender.__wrapped = true;
-        obj.render = wrappedRender;
-    }
-
-    let currentTurnstile = window.turnstile;
-    wrapTurnstileObj(currentTurnstile);
-
-    try {
-        Object.defineProperty(window, "turnstile", {
-            configurable: true,
-            get() {
-                return currentTurnstile;
-            },
-            set(val) {
-                currentTurnstile = val;
-                wrapTurnstileObj(currentTurnstile);
-            }
-        });
-    } catch (e) {}
-})();
-"""
+# ملفات العمل
+REGIONS_FILE = "regions.json"
+HASH_STORE   = "regions_state.json"   # يحفظ آخر بصمة لكل منطقة
+MAP_SELECTOR = "canvas, svg, #seatmap, .seatmap"  # عدّله حسب عنصر الخريطة الحقيقي
 
 
-# ======================================================================
-# 2) تيليجرام
-# ======================================================================
-def tg(method, fields, files=None):
-    """يرسل طلبًا لتيليجرام (نص أو صورة أو ملف) لمحادثتك فقط."""
-    token, chat = os.environ.get("TG_TOKEN"), os.environ.get("TG_CHAT_ID")
-    if not (token and chat):
-        print("(تيليجرام غير مضبوط: TG_TOKEN و TG_CHAT_ID)")
-        return False
-    fields = dict(fields, chat_id=chat)
+def load_regions():
+    with open(REGIONS_FILE, encoding="utf-8") as f:
+        data = json.load(f)
+    return data["regions"], float(data.get("threshold", 6.0))
+
+
+def load_prev_state():
+    if Path(HASH_STORE).exists():
+        with open(HASH_STORE, encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+
+def save_state(state):
+    with open(HASH_STORE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+def region_fingerprint(img):
+    """بصمة سريعة: متوسط الألوان لكل قناة."""
+    stat = ImageStat.Stat(img.convert("RGB"))
+    return [round(v, 2) for v in stat.mean]
+
+
+def diff_percent(img_a, img_b):
+    """نسبة الاختلاف البصري بين صورتين لنفس المنطقة."""
+    if img_a.size != img_b.size:
+        img_b = img_b.resize(img_a.size)
+    diff = ImageChops.difference(img_a.convert("RGB"), img_b.convert("RGB"))
+    stat = ImageStat.Stat(diff)
+    # متوسط الفرق على القنوات الثلاث منسوب لـ255
+    return (sum(stat.mean) / 3.0) / 255.0 * 100.0
+
+
+def send_telegram_photo(img_bytes, caption):
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto"
+    files = {"photo": ("region.png", img_bytes, "image/png")}
+    data  = {"chat_id": TG_CHAT_ID, "caption": caption}
     try:
-        if files:
-            boundary = uuid.uuid4().hex
-            body = b""
-            for k, v in fields.items():
-                body += f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
-            for k, (name, data) in files.items():
-                body += (f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"; filename="{name}"\r\n'
-                         f'Content-Type: image/png\r\n\r\n').encode() + data + b"\r\n"
-            body += f"--{boundary}--\r\n".encode()
-            req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}", body,
-                                         {"Content-Type": f"multipart/form-data; boundary={boundary}"})
-        else:
-            req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}",
-                                         urllib.parse.urlencode(fields).encode())
-        urllib.request.urlopen(req, timeout=30)
-        return True
+        requests.post(url, data=data, files=files, timeout=30)
     except Exception as e:
-        print("فشل إرسال تيليجرام:", e)
-        return False
+        print(f"[خطأ تلقرام] {e}")
 
 
-def send_alert(text, png):
-    """تنبيه بصورة؛ وإذا فشلت الصورة يرسل النص فقط."""
-    print(text)
-    tg("sendPhoto", {"caption": text}, {"photo": ("alert.png", png)}) or tg("sendMessage", {"text": text})
-
-
-# ======================================================================
-# 2.5) اكتشاف وحل Turnstile و reCAPTCHA عبر 2Captcha في أي وقت تظهر فيه
-# ======================================================================
-def install_turnstile_hook(page):
-    """يثبّت مراقب turnstile.render لالتقاط sitekey و callback في كل الإطارات."""
+def send_telegram_text(text):
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
     try:
-        page.add_init_script(TURNSTILE_HOOK_SCRIPT)
+        requests.post(url, data={"chat_id": TG_CHAT_ID, "text": text}, timeout=30)
+    except Exception as e:
+        print(f"[خطأ تلقرام] {e}")
+
+
+async def capture_map(page):
+    """يصوّر كامل منطقة الخريطة ويرجعها كصورة PIL."""
+    # ننتظر تحميل الخريطة
+    await page.wait_for_timeout(4000)
+    try:
+        el = await page.query_selector(MAP_SELECTOR)
+        if el:
+            png = await el.screenshot()
+        else:
+            png = await page.screenshot(full_page=True)
     except Exception:
-        pass
-    for frame in page.frames:
-        try:
-            frame.evaluate(TURNSTILE_HOOK_SCRIPT)
-        except Exception:
-            pass
+        png = await page.screenshot(full_page=True)
+    return Image.open(io.BytesIO(png))
 
 
-def solve_captcha_2captcha(api_key, page_url, site_key, user_agent, captcha_type="turnstile"):
-    """يطلب توكن Turnstile أو reCAPTCHA من 2Captcha ويُرجعه."""
-    if captcha_type == "recaptcha":
-        task = {
-            "type": "RecaptchaV2TaskProxyless",
-            "websiteURL": page_url,
-            "websiteKey": site_key,
-        }
-    else:
-        task = {
-            "type": "TurnstileTaskProxyless",
-            "websiteURL": page_url,
-            "websiteKey": site_key,
-            "userAgent": user_agent,
-        }
-
-    create_payload = json.dumps({
-        "clientKey": api_key,
-        "task": task,
-    }).encode("utf-8")
-
-    req = urllib.request.Request(
-        "https://api.2captcha.com/createTask",
-        data=create_payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        create_res = json.loads(resp.read().decode("utf-8"))
-
-    if create_res.get("errorId") != 0:
-        raise RuntimeError(f"فشل إنشاء مهمة 2Captcha: {create_res}")
-
-    task_id = create_res["taskId"]
-    for _ in range(40):
-        time.sleep(3)
-        res_payload = json.dumps({"clientKey": api_key, "taskId": task_id}).encode("utf-8")
-        res_req = urllib.request.Request(
-            "https://api.2captcha.com/getTaskResult",
-            data=res_payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(res_req, timeout=30) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
-
-        if result.get("errorId") != 0:
-            raise RuntimeError(f"خطأ من 2Captcha: {result}")
-
-        if result.get("status") == "ready":
-            sol = result.get("solution") or {}
-            return sol.get("token") or sol.get("gRecaptchaResponse") or ""
-
-    raise TimeoutError("انتهت مهلة انتظار الحل من 2Captcha")
+def crop_region(full_img, r):
+    box = (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"])
+    return full_img.crop(box)
 
 
-def _has_turnstile_signals(page):
-    """يتحقق هل الواجهة الحالية تعرض تحدي Cloudflare Turnstile."""
-    for fr in list(page.frames):
-        url = fr.url or ""
-        if "challenges.cloudflare.com" in url or "turnstile" in url:
-            return True
-        try:
-            txt = fr.locator("body").inner_text(timeout=700)
-            if any(k in txt for k in ("التحقق من أنك إنسان", "CLOUDFLARE", "فحص أمني سريع")):
-                return True
-        except Exception:
-            pass
-        try:
-            if fr.locator('.cf-turnstile, iframe[src*="challenges.cloudflare.com"]').count() > 0:
-                return True
-        except Exception:
-            pass
-    return False
+async def main():
+    regions, threshold = load_regions()
+    prev_state = load_prev_state()
+    new_state  = dict(prev_state)
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
+
+        context_kwargs = {"viewport": {"width": 1600, "height": 1000}}
+        if Path(STATE_FILE).exists():
+            context_kwargs["storage_state"] = STATE_FILE
+
+        context = await browser.new_context(**context_kwargs)
+        page = await context.new_page()
+
+        print("فتح الصفحة...")
+        await page.goto(TARGET_URL, wait_until="networkidle", timeout=90000)
+
+        full_img = await capture_map(page)
+        full_img.save("last_full_map.png")  # للتشخيص: شوفها عشان تضبط الإحداثيات
+
+        alerts = 0
+        for r in regions:
+            name = r["name"]
+            crop = crop_region(full_img, r)
+
+            # نحفظ صورة المنطقة الحالية
+            buf = io.BytesIO()
+            crop.save(buf, format="PNG")
+            crop_bytes = buf.getvalue()
+
+            fp = region_fingerprint(crop)
+            prev = prev_state.get(name)
+
+            if prev is None:
+                # أول مرة نشوف المنطقة — نسجّل فقط
+                print(f"[تسجيل أولي] {name}")
+                new_state[name] = {"fp": fp}
+                continue
+
+            # مقارنة بصرية: نعيد بناء بصمة ونقارن متوسط الفرق
+            # (نقارن البصمة اللونية كتقدير سريع)
+            fp_prev = prev["fp"]
+            delta = sum(abs(a - b) for a, b in zip(fp, fp_prev)) / 3.0 / 255.0 * 100.0
+
+            print(f"[{name}] نسبة التغيّر ≈ {delta:.2f}%")
+
+            if delta >= threshold:
+                alerts += 1
+                caption = (f"🎟️ تغيّر في: {name}\n"
+                           f"نسبة التغيّر ≈ {delta:.1f}%\n"
+                           f"يمكن فتح مقاعد جديدة! افتح الرابط فوراً.")
+                send_telegram_photo(crop_bytes, caption)
+                new_state[name] = {"fp": fp}
+            else:
+                new_state[name] = {"fp": fp}
+
+        if alerts == 0:
+            print("لا يوجد تغيّر في المناطق المراقَبة.")
+
+        # نحفظ الجلسة محدّثة والحالة
+        await context.storage_state(path=STATE_FILE)
+        await browser.close()
+
+    save_state(new_state)
 
 
-def _inject_and_trigger_token(frame, token, captcha_type):
-    """يحقن التوكن عبر native setter ويطلق الأحداث وcallbacks وإرسال النموذج إن وجد."""
-    if captcha_type == "recaptcha":
-        frame.evaluate(
-            """(tok) => {
-                const setNativeVal = (el, val) => {
-                    const proto = el.tagName === 'TEXTAREA'
-                        ? window.HTMLTextAreaElement.prototype
-                        : window.HTMLInputElement.prototype;
-                    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-                    if (desc && typeof desc.set === 'function') {
-                        desc.set.call(el, val);
-                    } else {
-                        el.value = val;
-                    }
-                    el.textContent = val;
-                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                };
-
-                const areas = document.querySelectorAll('textarea[name="g-recaptcha-response"], #g-recaptcha-response');
-                areas.forEach(el => {
-                    el.style.display = "block";
-                    setNativeVal(el, tok);
-                });
-
-                try {
-                    const cfg = window.___grecaptcha_cfg;
-                    if (cfg && cfg.clients) {
-                        const visited = new WeakSet();
-                        const walk = (obj, depth = 0) => {
-                            if (!obj || typeof obj !== 'object' || depth > 5 || visited.has(obj)) return;
-                            visited.add(obj);
-                            if (typeof obj.callback === 'function') {
-                                try { obj.callback(tok); } catch (e) {}
-                            }
-                            Object.values(obj).forEach(v => walk(v, depth + 1));
-                        };
-                        Object.values(cfg.clients).forEach(client => walk(client, 0));
-                    }
-                } catch (e) {}
-
-                const els = document.querySelectorAll('[data-callback]');
-                els.forEach(el => {
-                    const cbName = el.getAttribute('data-callback');
-                    if (cbName && typeof window[cbName] === 'function') {
-                        try { window[cbName](tok); } catch (e) {}
-                    }
-                });
-
-                areas.forEach(el => {
-                    const form = el.closest('form');
-                    if (form) {
-                        try { form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); } catch (e) {}
-                    }
-                });
-            }""",
-            token,
-        )
-    else:
-        frame.evaluate(
-            """(tok) => {
-                const setNativeVal = (el, val) => {
-                    const proto = el.tagName === 'TEXTAREA'
-                        ? window.HTMLTextAreaElement.prototype
-                        : window.HTMLInputElement.prototype;
-                    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-                    if (desc && typeof desc.set === 'function') {
-                        desc.set.call(el, val);
-                    } else {
-                        el.value = val;
-                    }
-                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                };
-
-                const inputs = document.querySelectorAll(
-                    'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
+if __name__ == "__main__":
+    asyncio.run(main())
