@@ -7,7 +7,7 @@ from PIL import Image, ImageChops
 from playwright.sync_api import sync_playwright
 
 # ---------------- الإعدادات ----------------
-TARGET_URL   = os.environ.get("TARGET_URL", "").strip()
+TARGET_URL   = "https://webook.com/ar/sa/ruh/sports-event/events/rsl-26-27-nassr-vs-al-qadsiah-d5g4z7t2/book"
 API_KEY      = os.environ.get("CAPTCHA_API_KEY", "").strip()
 TG_TOKEN     = os.environ.get("TG_TOKEN", "").strip()
 TG_CHAT      = os.environ.get("TG_CHAT", "").strip()
