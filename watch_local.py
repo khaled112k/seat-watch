@@ -147,7 +147,12 @@ def send_step(page, title):
 # ======================================================================
 def dismiss_cookie_banner(page):
     """يغلق نافذة الكوكيز إن ظهرت (قبول الكل أو رفض الكل الغير ضروري)"""
-    button_texts = ["قبول الكل", "رفض الكل الغير ضروري", "Accept All", "Reject All"]
+    button_texts = [
+        "قبول الكل",
+        "رفض الكل الغير ضروري",
+        "Accept All",
+        "Reject All",
+    ]
     for label in button_texts:
         try:
             btn = page.get_by_role("button", name=label).first
@@ -175,4 +180,49 @@ def dismiss_cookie_banner(page):
 
 def click_next_if_enabled(page):
     """يحاول الضغط على زر المتابعة أو التالي إن كان مفعلاً"""
-    labels = ["اختر التذاكر للمتابعة", "اختر التذاكر", "التالي", "متابعة", "Continue
+    labels = [
+        "اختر التذاكر للمتابعة",
+        "اختر التذاكر",
+        "التالي",
+        "متابعة",
+        "Continue",
+        "Next",
+    ]
+    for label in labels:
+        try:
+            btn = page.get_by_role("button", name=label).first
+            if btn.is_visible(timeout=1000) and btn.is_enabled(timeout=1000):
+                btn.click(timeout=3000)
+                print(f"➡️ تم الضغط على الزر: {label}")
+                page.wait_for_timeout(1500)
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def install_turnstile_hook(page):
+    try:
+        page.add_init_script(TURNSTILE_HOOK_SCRIPT)
+    except Exception:
+        pass
+    for frame in list(page.frames):
+        try:
+            frame.evaluate(TURNSTILE_HOOK_SCRIPT)
+        except Exception:
+            pass
+
+
+def solve_captcha_2captcha(api_key, page_url, site_key, user_agent, captcha_type="turnstile"):
+    task_type = "RecaptchaV2TaskProxyless" if captcha_type == "recaptcha" else "TurnstileTaskProxyless"
+    task = {
+        "type": task_type,
+        "websiteURL": page_url,
+        "websiteKey": site_key,
+    }
+    if captcha_type == "turnstile" and user_agent:
+        task["userAgent"] = user_agent
+
+    create_payload = json.dumps({"clientKey": api_key, "task": task}).encode("utf-8")
+    req = urllib.request.Request(
+        "
