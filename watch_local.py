@@ -611,3 +611,66 @@ def run_check():
     raw_cookies = (os.environ.get("WEBOOK_STATE") or "").strip()
     if not raw_cookies:
         raise EnvironmentError("المتغير WEBOOK_STATE غير مضبوط في الأسرار (Secrets).")
+
+    positions = load_positions()
+    watched_names = get_watched_sections(positions)
+
+    print(f"🚀 بدء المراقبة | الأقسام المتطابقة: {watched_names} | كل الإحداثيات: {list(positions.keys())}")
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+        )
+        context = make_context(browser, raw_cookies)
+        page = context.new_page()
+        install_turnstile_hook(page)
+
+        try:
+            active_page = open_map_and_prepare(page)
+            if not active_page:
+                return
+
+            available, screenshot_png = check_availability(active_page, positions, watched_names)
+
+            if available:
+                msg = f"🎟️ تذاكر متاحة!\nالأقسام: {', '.join(available)}\nالرابط: {EVENT_URL}"
+                send_alert(msg, screenshot_png)
+            else:
+                send_step(
+                    active_page,
+                    f"5️⃣ اكتمل الفحص ولا توجد تذاكر حالياً (تم فحص: {watched_names or list(positions.keys())})",
+                )
+
+        except Exception as e:
+            print(f"❌ خطأ غير متوقع: {e}")
+            send_step(page, f"⚠️ حدث خطأ أثناء التشغيل: {str(e)[:200]}")
+        finally:
+            browser.close()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ci", action="store_true", help="تشغيل دورة فحص واحدة")
+    ap.add_argument("--loop", action="store_true", help="تشغيل حلقة مستمرة")
+    ap.add_argument("--test-tg", action="store_true", help="اختبار اتصال تيليجرام")
+
+    args = ap.parse_args()
+
+    if args.test_tg:
+        success = tg("sendMessage", {"text": "✅ البوت يعمل ويرسل الرسائل بنجاح!"})
+        print("تم" if success else "فشل")
+    elif args.loop:
+        while True:
+            try:
+                run_check()
+            except Exception as e:
+                print(f"خطأ في الحلقة: {e}")
+            print(f"⏳ انتظار {INTERVAL_SECONDS} ثانية...")
+            time.sleep(INTERVAL_SECONDS)
+    else:
+        run_check()
+
+
+if __name__ == "__main__":
+    main()
