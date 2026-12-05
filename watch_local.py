@@ -1,5 +1,5 @@
 """
-مراقب مقاعد ويبوك مع تجاوز نافذة الكوكيز، حل الحماية الأمنية، وإرسال لقطة شاشة لكل خطوة عبر تيليجرام.
+مراقب مقاعد ويبوك مع تجاوز نافذة الكوكيز، حل Cloudflare Turnstile / reCAPTCHA، وإرسال لقطة شاشة لكل خطوة عبر تيليجرام.
 """
 import argparse
 import colorsys
@@ -287,9 +287,19 @@ def detect_and_solve_turnstile(page):
     if not found_challenge:
         return False
 
+    try:
+        cf_frame = page.locator('iframe[src*="challenges.cloudflare.com"]').first
+        if cf_frame.is_visible(timeout=1000):
+            cf_frame.click(timeout=2000)
+            page.wait_for_timeout(1000)
+    except Exception:
+        pass
+
     api_key = (os.environ.get("CAPTCHA_API_KEY") or "").strip()
     if not api_key:
-        print("⚠️ تم كشف فحص أمني لكن لا يوجد CAPTCHA_API_KEY")
+        msg = "⚠️ تم كشف فحص Cloudflare Turnstile لكن CAPTCHA_API_KEY غير مضبوط"
+        print(msg)
+        send_step(page, msg)
         return False
 
     site_key = ""
@@ -298,7 +308,9 @@ def detect_and_solve_turnstile(page):
     extract_js = (
         "() => {"
         "  const cap = window.__turnstileCaptured || {};"
-        "  if (cap.sitekey && /^0x/.test(cap.sitekey)) return { key: cap.sitekey, type: 'turnstile' };"
+        "  if (cap.sitekey && /^0x[0-9A-Za-z_-]{10,}$/.test(cap.sitekey.trim())) {"
+        "    return { key: cap.sitekey.trim(), type: 'turnstile' };"
+        "  }"
         "  const el = document.querySelector('[data-sitekey]');"
         "  if (el) {"
         "    const k = (el.getAttribute('data-sitekey') || '').trim();"
@@ -306,11 +318,15 @@ def detect_and_solve_turnstile(page):
         "  }"
         "  for (const fr of document.querySelectorAll('iframe')) {"
         "    const src = fr.src || '';"
-        "    const mTurn = src.match(/0x[0-9A-Za-z_-]{10,}/);"
+        "    const srcdoc = fr.getAttribute('srcdoc') || '';"
+        "    const mTurn = (src + ' ' + srcdoc).match(/0x[0-9A-Za-z_-]{10,}/);"
         "    if (mTurn) return { key: mTurn[0], type: 'turnstile' };"
-        "    const mRecap = src.match(/[?&]k=([0-9A-Za-z_-]{20,})/);"
+        "    const mRecap = (src + ' ' + srcdoc).match(/[?&]k=([0-9A-Za-z_-]{20,})/);"
         "    if (mRecap) return { key: mRecap[1], type: 'recaptcha' };"
         "  }"
+        "  const html = document.documentElement ? document.documentElement.innerHTML : '';"
+        "  const mHtml = html.match(/0x[0-9A-Za-z_-]{15,}/);"
+        "  if (mHtml) return { key: mHtml[0], type: 'turnstile' };"
         "  return null;"
         "}"
     )
@@ -339,7 +355,9 @@ def detect_and_solve_turnstile(page):
                 break
 
     if not site_key:
-        print("⚠️ تم كشف شاشة الفحص الأمني ولكن لم يُعثر على sitekey بعد")
+        msg = "⚠️ شاشة الفحص الأمني ظاهرة لكن لم يُعثر على sitekey (قد يكون الفحص تلقائياً من Cloudflare)"
+        print(msg)
+        send_step(page, msg)
         return False
 
     try:
@@ -382,7 +400,9 @@ def detect_and_solve_turnstile(page):
         page.wait_for_timeout(3000)
         return True
     except Exception as e:
-        print(f"❌ فشل حل الكابتشا: {e}")
+        msg = f"❌ فشل حل الكابتشا: {str(e)[:150]}"
+        print(msg)
+        send_step(page, msg)
         return False
 
 
@@ -591,66 +611,3 @@ def run_check():
     raw_cookies = (os.environ.get("WEBOOK_STATE") or "").strip()
     if not raw_cookies:
         raise EnvironmentError("المتغير WEBOOK_STATE غير مضبوط في الأسرار (Secrets).")
-
-    positions = load_positions()
-    watched_names = get_watched_sections(positions)
-
-    print(f"🚀 بدء المراقبة | الأقسام المتطابقة: {watched_names} | كل الإحداثيات: {list(positions.keys())}")
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
-        )
-        context = make_context(browser, raw_cookies)
-        page = context.new_page()
-        install_turnstile_hook(page)
-
-        try:
-            active_page = open_map_and_prepare(page)
-            if not active_page:
-                return
-
-            available, screenshot_png = check_availability(active_page, positions, watched_names)
-
-            if available:
-                msg = f"🎟️ تذاكر متاحة!\nالأقسام: {', '.join(available)}\nالرابط: {EVENT_URL}"
-                send_alert(msg, screenshot_png)
-            else:
-                send_step(
-                    active_page,
-                    f"5️⃣ اكتمل الفحص ولا توجد تذاكر حالياً (تم فحص: {watched_names or list(positions.keys())})",
-                )
-
-        except Exception as e:
-            print(f"❌ خطأ غير متوقع: {e}")
-            send_step(page, f"⚠️ حدث خطأ أثناء التشغيل: {str(e)[:200]}")
-        finally:
-            browser.close()
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--ci", action="store_true", help="تشغيل دورة فحص واحدة")
-    ap.add_argument("--loop", action="store_true", help="تشغيل حلقة مستمرة")
-    ap.add_argument("--test-tg", action="store_true", help="اختبار اتصال تيليجرام")
-
-    args = ap.parse_args()
-
-    if args.test_tg:
-        success = tg("sendMessage", {"text": "✅ البوت يعمل ويرسل الرسائل بنجاح!"})
-        print("تم" if success else "فشل")
-    elif args.loop:
-        while True:
-            try:
-                run_check()
-            except Exception as e:
-                print(f"خطأ في الحلقة: {e}")
-            print(f"⏳ انتظار {INTERVAL_SECONDS} ثانية...")
-            time.sleep(INTERVAL_SECONDS)
-    else:
-        run_check()
-
-
-if __name__ == "__main__":
-    main()
