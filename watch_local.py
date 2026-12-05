@@ -1,7 +1,5 @@
 """
-مراقب مقاعد الهلال على ويبوك.
-يعمل على GitHub Actions ويدعم الوضع المستمر المحلي باستخدام Playwright و 2Captcha.
-يقوم بالفحص البصري فقط ولا يحجز أي شيء.
+مراقب مقاعد الهلال على ويبوك (مع وضع التشخيص وإرسال لقطة شاشة لكل خطوة).
 """
 import argparse
 import colorsys
@@ -29,18 +27,16 @@ EVENT_URL = (
 VIEWPORT = {"width": 1400, "height": 1400}
 SECTIONS_FILE = HERE / "sections.txt"
 POSITIONS_FILE = HERE / "sections.json"
-STATE_FILE = HERE / "state.json"
 
-# عتبات الألوان (لتحديد ما إذا كان المربع ملوناً "متاحاً" أم رمادياً "غير متاح")
 SAT_MIN = 0.15
 VAL_MIN = 0.20
 FRAC_MIN = 0.10
 
 BOX_W, BOX_H = 10, 10
-CROP_ZOOM = 2
-
-LOOP_MINUTES = int(os.environ.get("LOOP_MINUTES") or 0)
 INTERVAL_SECONDS = int(os.environ.get("INTERVAL_SECONDS") or 30)
+
+# تفعيل إرسال لقطات لكل خطوة (ضعها "0" لاحقاً لإيقاف صور الخطوات والاكتفاء بالتنبيهات)
+DEBUG_STEPS = os.environ.get("DEBUG_STEPS", "1") == "1"
 
 TURNSTILE_HOOK_SCRIPT = """
 (() => {
@@ -79,12 +75,13 @@ TURNSTILE_HOOK_SCRIPT = """
 """
 
 # ======================================================================
-# 2) تيليجرام
+# 2) تيليجرام والتصوير المرحلي
 # ======================================================================
 def tg(method, fields, files=None):
     token = (os.environ.get("TG_TOKEN") or "").strip()
     chat = (os.environ.get("TG_CHAT_ID") or "").strip()
     if not (token and chat):
+        print("⚠️ TG_TOKEN أو TG_CHAT_ID غير مضبوط")
         return False
 
     payload_fields = dict(fields, chat_id=chat)
@@ -136,6 +133,18 @@ def send_alert(text, png=None):
     tg("sendMessage", {"text": text[:4000]})
 
 
+def send_step(page, title):
+    """يلتقط صورة حالية ويرسلها لتيليجرام مع عنوان الخطوة والرابط الحالي"""
+    if not DEBUG_STEPS:
+        return
+    try:
+        png = page.screenshot(scale="css", full_page=False)
+        caption = f"📸 {title}\n🔗 {page.url}"
+        send_alert(caption, png)
+    except Exception as e:
+        send_alert(f"⚠️ تعذر تصوير خطوة ({title}): {e}", None)
+
+
 # ======================================================================
 # 3) حل الكابتشا
 # ======================================================================
@@ -175,9 +184,6 @@ def solve_captcha_2captcha(api_key, page_url, site_key, user_agent, captcha_type
         raise RuntimeError(f"2Captcha Create Error: {create_res}")
 
     task_id = create_res.get("taskId")
-    if not task_id:
-        raise RuntimeError(f"2Captcha Missing taskId: {create_res}")
-
     for _ in range(35):
         time.sleep(2)
         res_payload = json.dumps({"clientKey": api_key, "taskId": task_id}).encode("utf-8")
@@ -189,9 +195,6 @@ def solve_captcha_2captcha(api_key, page_url, site_key, user_agent, captcha_type
         )
         with urllib.request.urlopen(res_req, timeout=30) as resp:
             result = json.loads(resp.read().decode("utf-8"))
-
-        if result.get("errorId") not in (0, None):
-            raise RuntimeError(f"2Captcha Result Error: {result}")
 
         if result.get("status") == "ready":
             sol = result.get("solution") or {}
@@ -278,11 +281,11 @@ def detect_and_solve_turnstile(page):
         return False
 
     try:
-        print(f"🛡️ جاري حل {captcha_type} (sitekey={site_key[:8]}...)")
+        print(f"🛡️ جاري حل {captcha_type}...")
         ua = page.evaluate("() => navigator.userAgent")
         token = solve_captcha_2captcha(api_key, page.url, site_key, ua, captcha_type)
         if not token:
-            raise RuntimeError("Empty token returned from 2Captcha")
+            raise RuntimeError("Empty token")
 
         if captcha_type == "recaptcha":
             inject_js = """
@@ -413,11 +416,17 @@ def select_hilal_team(page):
 def open_map_and_prepare(page):
     page.goto(EVENT_URL, wait_until="domcontentloaded", timeout=60000)
     page.wait_for_timeout(3000)
+    send_step(page, "1️⃣ فتح صفحة الفعالية")
 
-    detect_and_solve_turnstile(page)
+    solved = detect_and_solve_turnstile(page)
+    if solved:
+        send_step(page, "2️⃣ بعد حل الكابتشا الأولى")
+
     select_hilal_team(page)
+    page.wait_for_timeout(2000)
+    send_step(page, "3️⃣ بعد خطوة اختيار الفريق / المتابعة")
 
-    page.wait_for_timeout(4000)
+    page.wait_for_timeout(3000)
 
     map_frame = None
     for _ in range(15):
@@ -427,27 +436,30 @@ def open_map_and_prepare(page):
                 break
         if map_frame:
             break
-        detect_and_solve_turnstile(page)
+        if detect_and_solve_turnstile(page):
+            send_step(page, "🔄 حل كابتشا أثناء انتظار الخريطة")
         time.sleep(1)
 
     if not map_frame:
-        print("❌ لم يتم العثور على إطار خريطة المقاعد (seatcloud)")
+        frames_urls = [f.url for f in page.frames]
+        send_step(page, f"❌ لم يتم العثور على seatcloud | الإطارات: {frames_urls}")
         return None
 
     page.wait_for_timeout(3000)
+    send_step(page, "4️⃣ تم تحميل إطار خريطة المقاعد بنجاح")
     return page
 
 
 def check_availability(page, positions, watched_names):
-    """يأخذ لقطة ويفحص الألوان في المناطق المحددة ويرسم حدود الفحص للتوضيح"""
     png = page.screenshot(scale="css", full_page=False)
     img = Image.open(io.BytesIO(png)).convert("RGB")
     annotated = img.copy()
     draw = ImageDraw.Draw(annotated)
 
     available_sections = []
+    target_names = watched_names if watched_names else list(positions.keys())
 
-    for name in watched_names:
+    for name in target_names:
         if name not in positions:
             continue
         x, y = positions[name]
@@ -476,7 +488,7 @@ def check_availability(page, positions, watched_names):
             draw.rectangle([x1 - 2, y1 - 2, x2 + 2, y2 + 2], outline=(0, 255, 0), width=2)
         else:
             print(f"⚪ {name}: غير متاح (نسبة لون: {fraction:.2f})")
-            draw.rectangle([x1 - 1, y1 - 1, x2 + 1, y2 + 1], outline=(200, 200, 200), width=1)
+            draw.rectangle([x1 - 1, y1 - 1, x2 + 1, y2 + 1], outline=(255, 0, 0), width=1)
 
     out_buf = io.BytesIO()
     annotated.save(out_buf, format="PNG")
@@ -488,7 +500,8 @@ def check_availability(page, positions, watched_names):
 # ======================================================================
 def load_positions():
     if not POSITIONS_FILE.exists():
-        raise FileNotFoundError(f"ملف {POSITIONS_FILE.name} غير موجود.")
+        print(f"⚠️ ملف {POSITIONS_FILE.name} غير موجود!")
+        return {}
     raw = json.loads(POSITIONS_FILE.read_text(encoding="utf-8"))
     positions = {}
     for k, v in raw.items():
@@ -500,13 +513,15 @@ def load_positions():
 def get_watched_sections(positions):
     raw = os.environ.get("WATCH") or (SECTIONS_FILE.read_text(encoding="utf-8") if SECTIONS_FILE.exists() else "")
     names = [x.strip().upper() for x in raw.replace("\n", ",").split(",") if x.strip()]
-    known = []
-    for n in names:
-        if n in positions and n not in known:
-            known.append(n)
+    known = [n for n in names if n in positions]
     unknown = [n for n in names if n not in positions]
     if unknown:
-        print(f"⚠️ الأقسام التالية غير موجودة في sections.json وتم تجاهلها: {unknown}")
+        msg = (
+            f"⚠️ عدم تطابق في الأسماء!\n"
+            f"المطلوب مراقبته: {unknown}\n"
+            f"الموجود في sections.json: {list(positions.keys())}"
+        )
+        send_alert(msg, None)
     return known
 
 
@@ -518,11 +533,7 @@ def run_check():
     positions = load_positions()
     watched_names = get_watched_sections(positions)
 
-    if not watched_names:
-        print("❌ لا توجد أقسام للمراقبة. تأكد من sections.json و sections.txt أو المتغير WATCH.")
-        return
-
-    print(f"🚀 بدء المراقبة للأقسام: {watched_names}")
+    print(f"🚀 بدء المراقبة | الأقسام المتطابقة: {watched_names} | كل الإحداثيات: {list(positions.keys())}")
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -536,8 +547,6 @@ def run_check():
         try:
             active_page = open_map_and_prepare(page)
             if not active_page:
-                fail_png = page.screenshot(scale="css", full_page=False)
-                send_alert("❌ فشل في تحميل خريطة المقاعد أو تجاوز الحماية.", fail_png)
                 return
 
             available, screenshot_png = check_availability(active_page, positions, watched_names)
@@ -546,23 +555,18 @@ def run_check():
                 msg = f"🎟️ تذاكر متاحة!\nالأقسام: {', '.join(available)}\nالرابط: {EVENT_URL}"
                 send_alert(msg, screenshot_png)
             else:
-                print("💤 لا توجد تذاكر في هذه الدورة.")
+                send_step(active_page, f"5️⃣ اكتمل الفحص ولا توجد تذاكر حالياً (تم فحص: {watched_names or list(positions.keys())})")
 
         except Exception as e:
             print(f"❌ خطأ غير متوقع: {e}")
-            err_png = None
-            try:
-                err_png = page.screenshot(scale="css", full_page=False)
-            except Exception:
-                pass
-            send_alert(f"⚠️ حدث خطأ أثناء التشغيل: {str(e)[:200]}", err_png)
+            send_step(page, f"⚠️ حدث خطأ أثناء التشغيل: {str(e)[:200]}")
         finally:
             browser.close()
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ci", action="store_true", help="تشغيل دورة فحص واحدة (مناسب لـ GitHub Actions)")
+    ap.add_argument("--ci", action="store_true", help="تشغيل دورة فحص واحدة")
     ap.add_argument("--loop", action="store_true", help="تشغيل حلقة مستمرة")
     ap.add_argument("--test-tg", action="store_true", help="اختبار اتصال تيليجرام")
 
