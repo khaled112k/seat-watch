@@ -1,5 +1,5 @@
 """
-مراقب مقاعد الهلال على ويبوك (مع وضع التشخيص وإرسال لقطة شاشة لكل خطوة).
+مراقب مقاعد ويبوك مع تجاوز نافذة الكوكيز وإرسال لقطة شاشة لكل خطوة عبر تيليجرام.
 """
 import argparse
 import colorsys
@@ -34,8 +34,6 @@ FRAC_MIN = 0.10
 
 BOX_W, BOX_H = 10, 10
 INTERVAL_SECONDS = int(os.environ.get("INTERVAL_SECONDS") or 30)
-
-# تفعيل إرسال لقطات لكل خطوة (ضعها "0" لاحقاً لإيقاف صور الخطوات والاكتفاء بالتنبيهات)
 DEBUG_STEPS = os.environ.get("DEBUG_STEPS", "1") == "1"
 
 TURNSTILE_HOOK_SCRIPT = """
@@ -134,7 +132,6 @@ def send_alert(text, png=None):
 
 
 def send_step(page, title):
-    """يلتقط صورة حالية ويرسلها لتيليجرام مع عنوان الخطوة والرابط الحالي"""
     if not DEBUG_STEPS:
         return
     try:
@@ -146,8 +143,36 @@ def send_step(page, title):
 
 
 # ======================================================================
-# 3) حل الكابتشا
+# 3) إغلاق نافذة الكوكيز وحل الكابتشا
 # ======================================================================
+def dismiss_cookie_banner(page):
+    """يغلق نافذة الكوكيز إن ظهرت (قبول الكل أو رفض الكل الغير ضروري)"""
+    button_texts = ["قبول الكل", "رفض الكل الغير ضروري", "Accept All", "Reject All"]
+    for label in button_texts:
+        try:
+            btn = page.get_by_role("button", name=label).first
+            if btn.is_visible(timeout=1200):
+                btn.click()
+                print(f"🍪 تم إغلاق نافذة الكوكيز بالضغط على: {label}")
+                page.wait_for_timeout(800)
+                return True
+        except Exception:
+            pass
+
+    for label in button_texts:
+        try:
+            btn = page.get_by_text(label, exact=False).first
+            if btn.is_visible(timeout=800):
+                btn.click()
+                print(f"🍪 تم إغلاق نافذة الكوكيز عبر النص: {label}")
+                page.wait_for_timeout(800)
+                return True
+        except Exception:
+            pass
+
+    return False
+
+
 def install_turnstile_hook(page):
     try:
         page.add_init_script(TURNSTILE_HOOK_SCRIPT)
@@ -196,6 +221,9 @@ def solve_captcha_2captcha(api_key, page_url, site_key, user_agent, captcha_type
         with urllib.request.urlopen(res_req, timeout=30) as resp:
             result = json.loads(resp.read().decode("utf-8"))
 
+        if result.get("errorId") not in (0, None):
+            raise RuntimeError(f"2Captcha Result Error: {result}")
+
         if result.get("status") == "ready":
             sol = result.get("solution") or {}
             return sol.get("token") or sol.get("gRecaptchaResponse") or ""
@@ -204,7 +232,14 @@ def solve_captcha_2captcha(api_key, page_url, site_key, user_agent, captcha_type
 
 
 def detect_and_solve_turnstile(page):
-    challenge_markers = ["يتم التحقق الآن", "فحص أمني", "Checking your browser", "Verify you are human"]
+    dismiss_cookie_banner(page)
+    challenge_markers = [
+        "يتم التحقق الآن",
+        "فحص أمني",
+        "فحص أمني سريع",
+        "Checking your browser",
+        "Verify you are human",
+    ]
     target_frame = None
 
     for frame in list(page.frames):
@@ -386,17 +421,17 @@ def make_context(browser, raw_cookies):
 
 
 def select_hilal_team(page):
-    """يختار فريق الهلال إذا طُلب ذلك"""
+    dismiss_cookie_banner(page)
     try:
         hilal_btn = page.get_by_text("الهلال", exact=False).first
-        if hilal_btn.is_visible(timeout=3000):
+        if hilal_btn.is_visible(timeout=2500):
             hilal_btn.click()
             print("✅ تم اختيار الهلال")
             page.wait_for_timeout(500)
 
             try:
                 checkbox = page.locator("input[type='checkbox']").first
-                if checkbox.is_visible(timeout=2000) and not checkbox.is_checked():
+                if checkbox.is_visible(timeout=1500) and not checkbox.is_checked():
                     checkbox.check()
                     print("✅ تم تحديد الموافقة")
             except Exception:
@@ -404,7 +439,7 @@ def select_hilal_team(page):
 
             try:
                 cta_btn = page.get_by_text("اختر التذاكر", exact=False).first
-                if cta_btn.is_visible(timeout=2500):
+                if cta_btn.is_visible(timeout=2000):
                     cta_btn.click()
                     print("➡️ الضغط على اختر التذاكر")
             except Exception:
@@ -415,14 +450,17 @@ def select_hilal_team(page):
 
 def open_map_and_prepare(page):
     page.goto(EVENT_URL, wait_until="domcontentloaded", timeout=60000)
-    page.wait_for_timeout(3000)
-    send_step(page, "1️⃣ فتح صفحة الفعالية")
+    page.wait_for_timeout(2500)
+    dismiss_cookie_banner(page)
+    send_step(page, "1️⃣ فتح الصفحة بعد إغلاق الكوكيز")
 
     solved = detect_and_solve_turnstile(page)
+    dismiss_cookie_banner(page)
     if solved:
-        send_step(page, "2️⃣ بعد حل الكابتشا الأولى")
+        send_step(page, "2️⃣ بعد حل الكابتشا")
 
     select_hilal_team(page)
+    dismiss_cookie_banner(page)
     page.wait_for_timeout(2000)
     send_step(page, "3️⃣ بعد خطوة اختيار الفريق / المتابعة")
 
@@ -430,6 +468,7 @@ def open_map_and_prepare(page):
 
     map_frame = None
     for _ in range(15):
+        dismiss_cookie_banner(page)
         for f in list(page.frames):
             if "seatcloud" in (f.url or "").lower():
                 map_frame = f
@@ -446,7 +485,8 @@ def open_map_and_prepare(page):
         return None
 
     page.wait_for_timeout(3000)
-    send_step(page, "4️⃣ تم تحميل إطار خريطة المقاعد بنجاح")
+    dismiss_cookie_banner(page)
+    send_step(page, "4️⃣ تم تحميل إطار خريطة المقاعد")
     return page
 
 
