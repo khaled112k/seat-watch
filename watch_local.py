@@ -1,5 +1,6 @@
 """
-مراقب مقاعد ويبوك مع تجاوز نافذة الكوكيز، حل Cloudflare Turnstile / reCAPTCHA، وإرسال لقطة شاشة لكل خطوة عبر تيليجرام.
+مراقب مقاعد ويبوك مع تجاوز نافذة الكوكيز، حل Cloudflare Turnstile / reCAPTCHA،
+والانتظار الذكي لظهور إطار خريطة المقاعد (seatcloud) وإرسال لقطات الخطوات عبر تيليجرام.
 """
 import argparse
 import colorsys
@@ -226,6 +227,9 @@ def solve_captcha_2captcha(api_key, page_url, site_key, user_agent, captcha_type
         raise RuntimeError(f"2Captcha Create Error: {create_res}")
 
     task_id = create_res.get("taskId")
+    if not task_id:
+        raise RuntimeError(f"2Captcha Missing taskId: {create_res}")
+
     for _ in range(35):
         time.sleep(2)
         res_payload = json.dumps({"clientKey": api_key, "taskId": task_id}).encode("utf-8")
@@ -355,9 +359,7 @@ def detect_and_solve_turnstile(page):
                 break
 
     if not site_key:
-        msg = "⚠️ شاشة الفحص الأمني ظاهرة لكن لم يُعثر على sitekey (قد يكون الفحص تلقائياً من Cloudflare)"
-        print(msg)
-        send_step(page, msg)
+        print("⚠️ شاشة الفحص الأمني ظاهرة لكن لم يُعثر على sitekey بعد في هذه المحاولة")
         return False
 
     try:
@@ -433,7 +435,20 @@ def make_context(browser, raw_cookies):
         if pp:
             proxy_cfg["password"] = pp
 
-    ctx = browser.new_context(viewport=VIEWPORT, proxy=proxy_cfg)
+    default_ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    )
+    ctx = browser.new_context(
+        viewport=VIEWPORT,
+        proxy=proxy_cfg,
+        user_agent=default_ua,
+        ignore_https_errors=bool(proxy_cfg),
+    )
+    ctx.add_init_script(
+        "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
+    )
 
     valid_cookies = []
     for c in items:
@@ -491,39 +506,45 @@ def select_hilal_team(page):
 
 def open_map_and_prepare(page):
     page.goto(EVENT_URL, wait_until="domcontentloaded", timeout=60000)
-    page.wait_for_timeout(2500)
+    page.wait_for_timeout(3000)
     dismiss_cookie_banner(page)
     send_step(page, "1️⃣ فتح الصفحة بعد إغلاق الكوكيز")
 
-    solved = detect_and_solve_turnstile(page)
-    dismiss_cookie_banner(page)
-    if solved:
-        send_step(page, "2️⃣ بعد حل الكابتشا")
-
     select_hilal_team(page)
     dismiss_cookie_banner(page)
-    page.wait_for_timeout(2000)
-    send_step(page, "3️⃣ بعد خطوة اختيار الفريق / المتابعة")
-
-    page.wait_for_timeout(3000)
 
     map_frame = None
-    for _ in range(15):
+    solved_once = False
+
+    for _ in range(18):
         dismiss_cookie_banner(page)
-        click_next_if_enabled(page)
+
         for f in list(page.frames):
             if "seatcloud" in (f.url or "").lower():
                 map_frame = f
                 break
         if map_frame:
             break
-        if detect_and_solve_turnstile(page):
-            send_step(page, "🔄 حل كابتشا أثناء انتظار الخريطة")
-        time.sleep(1)
+
+        if not solved_once:
+            if detect_and_solve_turnstile(page):
+                solved_once = True
+                send_step(page, "2️⃣ بعد محاولة حل الكابتشا")
+
+        click_next_if_enabled(page)
+        page.wait_for_timeout(2000)
 
     if not map_frame:
         frames_urls = [f.url for f in page.frames]
-        send_step(page, f"❌ لم يتم العثور على seatcloud | الإطارات: {frames_urls}")
+        body_preview = ""
+        try:
+            body_preview = re.sub(r"\s+", " ", page.locator("body").inner_text(timeout=1500))[:180]
+        except Exception:
+            pass
+        send_step(
+            page,
+            f"❌ لم يفتح seatcloud بعد الانتظار | النص: {body_preview} | الإطارات: {frames_urls[:6]}",
+        )
         return None
 
     page.wait_for_timeout(3000)
@@ -620,7 +641,12 @@ def run_check():
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=True,
-            args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+            args=[
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-blink-features=AutomationControlled",
+            ],
         )
         context = make_context(browser, raw_cookies)
         page = context.new_page()
