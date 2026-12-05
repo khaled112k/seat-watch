@@ -1,6 +1,6 @@
 """
-مراقب مقاعد الهلال (L1-L13) على ويبوك.
-يعمل على GitHub Actions باستخدام Playwright و 2Captcha.
+مراقب مقاعد الهلال على ويبوك.
+يعمل على GitHub Actions ويدعم الوضع المستمر المحلي باستخدام Playwright و 2Captcha.
 يقوم بالفحص البصري فقط ولا يحجز أي شيء.
 """
 import argparse
@@ -22,46 +22,58 @@ from playwright.sync_api import sync_playwright
 # 1) الإعدادات
 # ======================================================================
 HERE = Path(__file__).resolve().parent
-EVENT_URL = os.environ.get("EVENT_URL") or "https://webook.com/ar/SA/RUH/sports-event/events/rsl-26-27-nassr-vs-al-hilal-m7g1a8l6z5/book"
+EVENT_URL = (
+    os.environ.get("EVENT_URL")
+    or "https://webook.com/ar/SA/RUH/sports-event/events/rsl-26-27-nassr-vs-al-hilal-m7g1a8l6z5/book"
+)
 VIEWPORT = {"width": 1400, "height": 1400}
 SECTIONS_FILE = HERE / "sections.txt"
 POSITIONS_FILE = HERE / "sections.json"
 STATE_FILE = HERE / "state.json"
 
 # عتبات الألوان (لتحديد ما إذا كان المربع ملوناً "متاحاً" أم رمادياً "غير متاح")
-SAT_MIN = 0.15    # تشبع اللون (الرمادي تشبعه قريب من 0)
-VAL_MIN = 0.20    # سطوع اللون
-FRAC_MIN = 0.10   # نسبة البكسلات الملونة المطلوبة لاعتبار المربع "متاحاً"
+SAT_MIN = 0.15
+VAL_MIN = 0.20
+FRAC_MIN = 0.10
 
-BOX_W, BOX_H = 10, 10  # حجم منطقة الفحص حول المركز (بكسل)
-CROP_ZOOM = 2    # تكبير صورة التنبيه
+BOX_W, BOX_H = 10, 10
+CROP_ZOOM = 2
 
 LOOP_MINUTES = int(os.environ.get("LOOP_MINUTES") or 0)
-INTERVAL_SECONDS = int(os.environ.get("INTERVAL_SECONDS") or 30) # محاولة التقريب لـ 30 ثانية
+INTERVAL_SECONDS = int(os.environ.get("INTERVAL_SECONDS") or 30)
 
 TURNSTILE_HOOK_SCRIPT = """
 (() => {
     if (window.__turnstileHookInstalled) return;
     window.__turnstileHookInstalled = true;
     window.__turnstileCaptured = window.__turnstileCaptured || { sitekey: "", callback: null };
+
     function wrap(obj) {
         if (!obj || typeof obj.render !== "function" || obj.render.__wrapped) return;
         const orig = obj.render.bind(obj);
         obj.render = function(container, params) {
             try {
-                if (params && params.sitekey) window.__turnstileCaptured.sitekey = params.sitekey;
-                if (params && typeof params.callback === "function") window.__turnstileCaptured.callback = params.callback;
+                if (params && params.sitekey) {
+                    window.__turnstileCaptured.sitekey = params.sitekey;
+                }
+                if (params && typeof params.callback === "function") {
+                    window.__turnstileCaptured.callback = params.callback;
+                }
             } catch (e) {}
             return orig(container, params);
         };
         obj.render.__wrapped = true;
     }
+
     let ts = window.turnstile;
     wrap(ts);
     Object.defineProperty(window, "turnstile", {
         configurable: true,
         get() { return ts; },
-        set(val) { ts = val; wrap(ts); }
+        set(val) {
+            ts = val;
+            wrap(ts);
+        }
     });
 })();
 """
@@ -70,328 +82,492 @@ TURNSTILE_HOOK_SCRIPT = """
 # 2) تيليجرام
 # ======================================================================
 def tg(method, fields, files=None):
-    token, chat = os.environ.get("TG_TOKEN"), os.environ.get("TG_CHAT_ID")
-    if not (token and chat): return False
-    fields = dict(fields, chat_id=chat)
+    token = (os.environ.get("TG_TOKEN") or "").strip()
+    chat = (os.environ.get("TG_CHAT_ID") or "").strip()
+    if not (token and chat):
+        return False
+
+    payload_fields = dict(fields, chat_id=chat)
     try:
         if files:
             boundary = uuid.uuid4().hex
-            body = b""
-            for k, v in fields.items():
-                body += f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
-            for k, (name, data) in files.items():
-                body += (f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"; filename="{name}"\r\n'
-                         f'Content-Type: image/png\r\n\r\n').encode() + data + b"\r\n"
-            body += f"--{boundary}--\r\n".encode()
-            req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}", body,
-                                         {"Content-Type": f"multipart/form-data; boundary={boundary}"})
+            body = bytearray()
+            for k, v in payload_fields.items():
+                body.extend(
+                    f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode("utf-8")
+                )
+            for field_name, (filename, data) in files.items():
+                body.extend(
+                    (
+                        f'--{boundary}\r\nContent-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'
+                        f"Content-Type: image/png\r\n\r\n"
+                    ).encode("utf-8")
+                )
+                body.extend(data)
+                body.extend(b"\r\n")
+            body.extend(f"--{boundary}--\r\n".encode("utf-8"))
+
+            req = urllib.request.Request(
+                f"https://api.telegram.org/bot{token}/{method}",
+                data=bytes(body),
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                method="POST",
+            )
         else:
-            req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}",
-                                         urllib.parse.urlencode(fields).encode())
-        urllib.request.urlopen(req, timeout=30)
-        return True
+            req = urllib.request.Request(
+                f"https://api.telegram.org/bot{token}/{method}",
+                data=urllib.parse.urlencode(payload_fields).encode("utf-8"),
+                method="POST",
+            )
+
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status == 200
     except Exception as e:
         print("Telegram Error:", e)
         return False
 
-def send_alert(text, png):
+
+def send_alert(text, png=None):
     print(text)
-    tg("sendPhoto", {"caption": text}, {"photo": ("alert.png", png)}) or tg("sendMessage", {"text": text})
+    if png:
+        sent = tg("sendPhoto", {"caption": text[:1020]}, {"photo": ("alert.png", png)})
+        if sent:
+            return
+    tg("sendMessage", {"text": text[:4000]})
+
 
 # ======================================================================
 # 3) حل الكابتشا
 # ======================================================================
 def install_turnstile_hook(page):
-    try: page.add_init_script(TURNSTILE_HOOK_SCRIPT)
-    except: pass
-    for frame in page.frames:
-        try: frame.evaluate(TURNSTILE_HOOK_SCRIPT)
-        except: pass
+    try:
+        page.add_init_script(TURNSTILE_HOOK_SCRIPT)
+    except Exception:
+        pass
+    for frame in list(page.frames):
+        try:
+            frame.evaluate(TURNSTILE_HOOK_SCRIPT)
+        except Exception:
+            pass
+
 
 def solve_captcha_2captcha(api_key, page_url, site_key, user_agent, captcha_type="turnstile"):
     task_type = "RecaptchaV2TaskProxyless" if captcha_type == "recaptcha" else "TurnstileTaskProxyless"
-    task = {"type": task_type, "websiteURL": page_url, "websiteKey": site_key}
-    if captcha_type == "turnstile": task["userAgent"] = user_agent
-    
+    task = {
+        "type": task_type,
+        "websiteURL": page_url,
+        "websiteKey": site_key,
+    }
+    if captcha_type == "turnstile" and user_agent:
+        task["userAgent"] = user_agent
+
     create_payload = json.dumps({"clientKey": api_key, "task": task}).encode("utf-8")
-    req = urllib.request.Request("https://api.2captcha.com/createTask", data=create_payload,
-                                 headers={"Content-Type": "application/json"}, method="POST")
+    req = urllib.request.Request(
+        "https://api.2captcha.com/createTask",
+        data=create_payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
     with urllib.request.urlopen(req, timeout=30) as resp:
         create_res = json.loads(resp.read().decode("utf-8"))
-    if create_res.get("errorId") != 0: raise RuntimeError(f"2Captcha Create Error: {create_res}")
-    
-    task_id = create_res["taskId"]
-    for _ in range(25): # انتظار أقصر قليلاً
+
+    if create_res.get("errorId") != 0:
+        raise RuntimeError(f"2Captcha Create Error: {create_res}")
+
+    task_id = create_res.get("taskId")
+    if not task_id:
+        raise RuntimeError(f"2Captcha Missing taskId: {create_res}")
+
+    for _ in range(35):
         time.sleep(2)
-        res_req = urllib.request.Request("https://api.2captcha.com/getTaskResult",
-                                         data=json.dumps({"clientKey": api_key, "taskId": task_id}).encode("utf-8"),
-                                         headers={"Content-Type": "application/json"}, method="POST")
+        res_payload = json.dumps({"clientKey": api_key, "taskId": task_id}).encode("utf-8")
+        res_req = urllib.request.Request(
+            "https://api.2captcha.com/getTaskResult",
+            data=res_payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
         with urllib.request.urlopen(res_req, timeout=30) as resp:
             result = json.loads(resp.read().decode("utf-8"))
+
+        if result.get("errorId") not in (0, None):
+            raise RuntimeError(f"2Captcha Result Error: {result}")
+
         if result.get("status") == "ready":
             sol = result.get("solution") or {}
             return sol.get("token") or sol.get("gRecaptchaResponse") or ""
+
     raise TimeoutError("2Captcha Timeout")
 
+
 def detect_and_solve_turnstile(page):
-    challenge_markers = ["يتم التحقق الآن", "فحص أمني", "Checking your browser"]
+    challenge_markers = ["يتم التحقق الآن", "فحص أمني", "Checking your browser", "Verify you are human"]
     target_frame = None
+
     for frame in list(page.frames):
-        try: txt = frame.locator("body").inner_text(timeout=1000)
-        except: txt = ""
-        try: has_widget = frame.locator('iframe[src*="challenges.cloudflare.com"], .cf-turnstile').count() > 0
-        except: has_widget = False
-        
-        if any(m in txt for m in challenge_markers) or has_widget or "challenges.cloudflare.com" in frame.url:
-            target_frame = frame if "challenges.cloudflare.com" not in frame.url else (frame.parent_frame or page.main_frame)
+        try:
+            txt = frame.locator("body").inner_text(timeout=1000)
+        except Exception:
+            txt = ""
+        try:
+            has_widget = frame.locator('iframe[src*="challenges.cloudflare.com"], .cf-turnstile').count() > 0
+        except Exception:
+            has_widget = False
+
+        if any(m in txt for m in challenge_markers) or has_widget or "challenges.cloudflare.com" in (frame.url or ""):
+            if "challenges.cloudflare.com" in (frame.url or ""):
+                target_frame = frame.parent_frame or page.main_frame
+            else:
+                target_frame = frame
             break
-            
-    if not target_frame: return False
-    
-    api_key = os.environ.get("CAPTCHA_API_KEY", "").strip()
+
+    if not target_frame:
+        return False
+
+    api_key = (os.environ.get("CAPTCHA_API_KEY") or "").strip()
     if not api_key:
-        print("⚠️ كشف حماية لكن لا يوجد CAPTCHA_API_KEY")
+        print("⚠️ تم كشف حماية لكن لا يوجد CAPTCHA_API_KEY")
         return False
 
     site_key = ""
     captcha_type = "turnstile"
-    # استخراج المفتاح (نفس المنطق السابق باختصار)
+
+    extract_js = """
+    () => {
+        const cap = window.__turnstileCaptured || {};
+        if (cap.sitekey && /^0x/.test(cap.sitekey)) {
+            return { key: cap.sitekey, type: 'turnstile' };
+        }
+        const el = document.querySelector('[data-sitekey]');
+        if (el) {
+            const k = (el.getAttribute('data-sitekey') || '').trim();
+            if (k) {
+                return { key: k, type: k.startsWith('6L') ? 'recaptcha' : 'turnstile' };
+            }
+        }
+        const iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+        if (iframe && iframe.src) {
+            const m = iframe.src.match(/0x[0-9A-Za-z_-]{10,}/);
+            if (m) return { key: m[0], type: 'turnstile' };
+        }
+        return null;
+    }
+    """
+
     for f in [target_frame, page.main_frame] + list(page.frames):
         try:
-            info = f.evaluate("""() => {
-                const cap = window.__turnstileCaptured || {};
-                if (cap.sitekey && /^0x/.test(cap.sitekey)) return { key: cap.sitekey, type: 'turnstile' };
-                const el = document.querySelector('[data-sitekey]');
-                if (el) {
-                    const k = el.getAttribute('data-sitekey');
-                    return { key: k, type: k.startsWith('6L') ? 'recaptcha' : 'turnstile' };
-                }
-                return null;
-            }""")
-            if info and info['key']:
-                site_key = info['key']
-                captcha_type = info['type']
+            info = f.evaluate(extract_js)
+            if info and info.get("key"):
+                site_key = info["key"]
+                captcha_type = info.get("type") or "turnstile"
                 target_frame = f
                 break
-        except: pass
-        
+        except Exception:
+            pass
+
     if not site_key:
-        # بحث احتياطي في URL
-        for f in page.frames:
-            m = re.search(r"0x[0-9A-Za-z_-]{10,}", f.url)
-            if m: site_key, captcha_type, target_frame = m.group(0), "turnstile", f; break
-            
-    if not site_key: return False
+        for f in list(page.frames):
+            m = re.search(r"0x[0-9A-Za-z_-]{10,}", f.url or "")
+            if m:
+                site_key = m.group(0)
+                captcha_type = "turnstile"
+                target_frame = f
+                break
+
+    if not site_key:
+        return False
 
     try:
-        print(f"🛡️ جاري حل {captcha_type}...")
-        ua = page.evaluate("navigator.userAgent")
+        print(f"🛡️ جاري حل {captcha_type} (sitekey={site_key[:8]}...)")
+        ua = page.evaluate("() => navigator.userAgent")
         token = solve_captcha_2captcha(api_key, page.url, site_key, ua, captcha_type)
-        if not token: raise RuntimeError("No Token")
-        
+        if not token:
+            raise RuntimeError("Empty token returned from 2Captcha")
+
         if captcha_type == "recaptcha":
-            target_frame.evaluate(f"""() => {{
-                const t = document.querySelector('#g-recaptcha-response, textarea[name="g-recaptcha-response"]');
-                if(t) {{ t.value = "{token}"; t.dispatchEvent(new Event('change', {{bubbles:true}})); }}
-            }}""")
+            inject_js = """
+            (token) => {
+                const nodes = document.querySelectorAll('#g-recaptcha-response, textarea[name="g-recaptcha-response"]');
+                for (const el of nodes) {
+                    el.value = token;
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+            }
+            """
+            target_frame.evaluate(inject_js, token)
         else:
-            target_frame.evaluate(f"""() => {{
-                const t = document.querySelector('input[name="cf-turnstile-response"]');
-                if(t) {{ t.value = "{token}"; t.dispatchEvent(new Event('change', {{bubbles:true}})); }}
+            inject_js = """
+            (token) => {
+                const inputs = document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]');
+                for (const el of inputs) {
+                    el.value = token;
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                }
                 const cap = window.__turnstileCaptured || {};
-                if (typeof cap.callback === "function") cap.callback("{token}");
-            }}""")
-        print("✅ تم حقن التوكن")
-        page.wait_for_timeout(3000) # انتظار بعد الحل
+                if (typeof cap.callback === "function") {
+                    cap.callback(token);
+                }
+            }
+            """
+            target_frame.evaluate(inject_js, token)
+
+        print("✅ تم حقن التوكن بنجاح")
+        page.wait_for_timeout(3000)
         return True
     except Exception as e:
-        print(f"❌ فشل الحل: {e}")
+        print(f"❌ فشل حل الكابتشا: {e}")
         return False
+
 
 # ======================================================================
 # 4) المتصفح والخريطة
 # ======================================================================
+def normalize_proxy_server(raw_server):
+    s = (raw_server or "").strip()
+    if not s:
+        return None
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", s):
+        s = f"http://{s}"
+    return s
+
+
 def make_context(browser, raw_cookies):
     data = json.loads(raw_cookies)
     items = data.get("cookies", []) if isinstance(data, dict) else data
+
     proxy_cfg = None
-    ps = os.environ.get("PROXY_SERVER")
+    ps = normalize_proxy_server(os.environ.get("PROXY_SERVER"))
     if ps:
         proxy_cfg = {"server": ps}
-        if os.environ.get("PROXY_USERNAME"): proxy_cfg["username"] = os.environ["PROXY_USERNAME"]
-        if os.environ.get("PROXY_PASSWORD"): proxy_cfg["password"] = os.environ["PROXY_PASSWORD"]
-        
+        pu = (os.environ.get("PROXY_USERNAME") or "").strip()
+        pp = (os.environ.get("PROXY_PASSWORD") or "").strip()
+        if pu:
+            proxy_cfg["username"] = pu
+        if pp:
+            proxy_cfg["password"] = pp
+
     ctx = browser.new_context(viewport=VIEWPORT, proxy=proxy_cfg)
+
+    valid_cookies = []
     for c in items:
+        if not isinstance(c, dict) or not c.get("name") or not c.get("domain"):
+            continue
+        cookie_obj = {
+            "name": str(c["name"]),
+            "value": str(c.get("value") or ""),
+            "domain": str(c["domain"]),
+            "path": str(c.get("path") or "/"),
+            "httpOnly": bool(c.get("httpOnly")),
+            "secure": bool(c.get("secure")),
+            "sameSite": "Lax",
+        }
+        exp = c.get("expirationDate")
+        if exp is not None:
+            try:
+                exp_f = float(exp)
+                if exp_f > 0:
+                    cookie_obj["expires"] = exp_f
+            except Exception:
+                pass
+        valid_cookies.append(cookie_obj)
+
+    if valid_cookies:
         try:
-            ctx.add_cookies([{
-                "name": str(c["name"]), "value": str(c["value"]), "domain": str(c["domain"]),
-                "path": str(c.get("path") or "/"),
-                "expires": float(c.get("expirationDate") or -1),
-                "httpOnly": bool(c.get("httpOnly")), "secure": bool(c.get("secure")),
-                "sameSite": "Lax"
-            }])
-        except: pass
+            ctx.add_cookies(valid_cookies)
+        except Exception as e:
+            print(f"⚠️ تحذير أثناء إضافة الكوكيز: {e}")
+
     return ctx
+
 
 def select_hilal_team(page):
     """يختار فريق الهلال إذا طُلب ذلك"""
     try:
-        # البحث عن زر أو نص "الهلال"
-        hilal_btn = page.get_by_text("الهلال").first
+        hilal_btn = page.get_by_text("الهلال", exact=False).first
         if hilal_btn.is_visible(timeout=3000):
             hilal_btn.click()
             print("✅ تم اختيار الهلال")
-            # الموافقة على الشروط إذا ظهرت
+            page.wait_for_timeout(500)
+
             try:
                 checkbox = page.locator("input[type='checkbox']").first
-                if checkbox.is_visible(timeout=2000):
+                if checkbox.is_visible(timeout=2000) and not checkbox.is_checked():
                     checkbox.check()
                     print("✅ تم تحديد الموافقة")
-            except: pass
-            # زر المتابعة
+            except Exception:
+                pass
+
             try:
-                page.get_by_text("اختر التذاكر").first.click(timeout=3000)
-                print("➡️ الضغط على اختر التذاكر")
-            except: pass
+                cta_btn = page.get_by_text("اختر التذاكر", exact=False).first
+                if cta_btn.is_visible(timeout=2500):
+                    cta_btn.click()
+                    print("➡️ الضغط على اختر التذاكر")
+            except Exception:
+                pass
     except Exception as e:
-        print(f"⚠️ لم تظهر خطوة اختيار الفريق أو حدث خطأ: {e}")
+        print(f"ℹ️ لم تظهر خطوة اختيار الفريق أو تم تجاوزها: {e}")
+
 
 def open_map_and_prepare(page):
     page.goto(EVENT_URL, wait_until="domcontentloaded", timeout=60000)
     page.wait_for_timeout(3000)
-    
-    # حل الكابتشا الأولية إن وجدت
+
     detect_and_solve_turnstile(page)
-    
-    # اختيار الفريق
     select_hilal_team(page)
-    
-    page.wait_for_timeout(5000) # انتظار تحميل الخريطة
-    
-    # البحث عن إطار الخريطة
+
+    page.wait_for_timeout(4000)
+
     map_frame = None
-    for _ in range(10):
-        for f in page.frames:
-            if "seatcloud" in f.url:
+    for _ in range(15):
+        for f in list(page.frames):
+            if "seatcloud" in (f.url or "").lower():
                 map_frame = f
                 break
-        if map_frame: break
-        detect_and_solve_turnstile(page) # محاولة حل كابتشا قد تظهر أثناء التحميل
+        if map_frame:
+            break
+        detect_and_solve_turnstile(page)
         time.sleep(1)
-        
+
     if not map_frame:
-        print("❌ لم يتم العثور على خريطة المقاعد")
+        print("❌ لم يتم العثور على إطار خريطة المقاعد (seatcloud)")
         return None
-        
-    page.wait_for_timeout(3000) # استقرار الخريطة
-    return page # نعود بالصفحة الرئيسية لأخذ لقطة كاملة أو محددة
+
+    page.wait_for_timeout(3000)
+    return page
+
 
 def check_availability(page, positions, watched_names):
-    """يأخذ لقطة ويفحص الألوان في المناطق المحددة"""
-    # أخذ لقطة للصفحة كاملة (أو للإطار إذا أمكن، لكن لقطة الصفحة أسهل للتعامل مع الإحداثيات الثابتة)
-    png = page.screenshot(scale="css")
+    """يأخذ لقطة ويفحص الألوان في المناطق المحددة ويرسم حدود الفحص للتوضيح"""
+    png = page.screenshot(scale="css", full_page=False)
     img = Image.open(io.BytesIO(png)).convert("RGB")
-    
+    annotated = img.copy()
+    draw = ImageDraw.Draw(annotated)
+
     available_sections = []
-    
+
     for name in watched_names:
-        if name not in positions: continue
+        if name not in positions:
+            continue
         x, y = positions[name]
-        
-        # فحص المنطقة حول النقطة
+
+        x1 = max(0, x - BOX_W)
+        y1 = max(0, y - BOX_H)
+        x2 = min(img.width, x + BOX_W)
+        y2 = min(img.height, y + BOX_H)
+
         total_px = 0
         colored_px = 0
-        for i in range(max(0, x - BOX_W), min(img.width, x + BOX_W)):
-            for j in range(max(0, y - BOX_H), min(img.height, y + BOX_H)):
+        for i in range(x1, x2):
+            for j in range(y1, y2):
                 r, g, b = img.getpixel((i, j))
-                h, s, v = colorsys.rgb_to_hsv(r/255, g/255, b/255)
+                _, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
                 total_px += 1
                 if s > SAT_MIN and v > VAL_MIN:
                     colored_px += 1
-                    
+
         fraction = colored_px / max(total_px, 1)
         is_available = fraction >= FRAC_MIN
-        
+
         if is_available:
             print(f"🟢 {name}: متاح (نسبة لون: {fraction:.2f})")
             available_sections.append(name)
+            draw.rectangle([x1 - 2, y1 - 2, x2 + 2, y2 + 2], outline=(0, 255, 0), width=2)
         else:
-            print(f"⚪ {name}: غير متاح (رمادي)")
-            
-    return available_sections, png
+            print(f"⚪ {name}: غير متاح (نسبة لون: {fraction:.2f})")
+            draw.rectangle([x1 - 1, y1 - 1, x2 + 1, y2 + 1], outline=(200, 200, 200), width=1)
+
+    out_buf = io.BytesIO()
+    annotated.save(out_buf, format="PNG")
+    return available_sections, out_buf.getvalue()
+
 
 # ======================================================================
-# ... (تكملة للدوال السابقة)
+# 5) الإعدادات والتشغيل
+# ======================================================================
 def load_positions():
     if not POSITIONS_FILE.exists():
-        raise FileNotFoundError("ملف sections.json غير موجود. يرجى إنشاءه أولاً.")
-    return {k.upper(): tuple(v) for k, v in json.loads(POSITIONS_FILE.read_text(encoding="utf-8")).items()}
+        raise FileNotFoundError(f"ملف {POSITIONS_FILE.name} غير موجود.")
+    raw = json.loads(POSITIONS_FILE.read_text(encoding="utf-8"))
+    positions = {}
+    for k, v in raw.items():
+        if isinstance(v, (list, tuple)) and len(v) >= 2:
+            positions[str(k).strip().upper()] = (int(v[0]), int(v[1]))
+    return positions
+
 
 def get_watched_sections(positions):
     raw = os.environ.get("WATCH") or (SECTIONS_FILE.read_text(encoding="utf-8") if SECTIONS_FILE.exists() else "")
     names = [x.strip().upper() for x in raw.replace("\n", ",").split(",") if x.strip()]
-    # تصفية الأقسام الموجودة فقط في ملف الإحداثيات
-    known = [n for n in names if n in positions]
+    known = []
+    for n in names:
+        if n in positions and n not in known:
+            known.append(n)
     unknown = [n for n in names if n not in positions]
     if unknown:
         print(f"⚠️ الأقسام التالية غير موجودة في sections.json وتم تجاهلها: {unknown}")
     return known
 
+
 def run_check():
-    """الدالة الرئيسية للفحص الدوري"""
-    raw_cookies = os.environ.get("WEBOOK_STATE")
+    raw_cookies = (os.environ.get("WEBOOK_STATE") or "").strip()
     if not raw_cookies:
-        raise EnvironmentError("المتغير WEBOOK_STATE غير مضبوط في الأسرار.")
-    
+        raise EnvironmentError("المتغير WEBOOK_STATE غير مضبوط في الأسرار (Secrets).")
+
     positions = load_positions()
     watched_names = get_watched_sections(positions)
-    
+
     if not watched_names:
-        print("❌ لا توجد أقسام للمراقبة. تأكد من ملف sections.txt و sections.json")
+        print("❌ لا توجد أقسام للمراقبة. تأكد من sections.json و sections.txt أو المتغير WATCH.")
         return
 
     print(f"🚀 بدء المراقبة للأقسام: {watched_names}")
-    
+
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=['--no-sandbox', '--disable-setuid-sandbox'])
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+        )
         context = make_context(browser, raw_cookies)
         page = context.new_page()
         install_turnstile_hook(page)
-        
+
         try:
-            # 1. فتح الصفحة واختيار الفريق وحل الكابتشا
             active_page = open_map_and_prepare(page)
-            
             if not active_page:
-                send_alert("❌ فشل في تحميل خريطة الملعب أو تجاوز الحماية.", None)
+                fail_png = page.screenshot(scale="css", full_page=False)
+                send_alert("❌ فشل في تحميل خريطة المقاعد أو تجاوز الحماية.", fail_png)
                 return
 
-            # 2. فحص التوفر
             available, screenshot_png = check_availability(active_page, positions, watched_names)
-            
-            # 3. إرسال التنبيهات
+
             if available:
-                msg = f"🎟️ **تذاكر متاحة!**\nالأقسام: {', '.join(available)}\nالرابط: {EVENT_URL}"
-                # قص الصورة للتركيز على المناطق المتاحة (اختياري، هنا نرسل كاملة للتوضيح)
+                msg = f"🎟️ تذاكر متاحة!\nالأقسام: {', '.join(available)}\nالرابط: {EVENT_URL}"
                 send_alert(msg, screenshot_png)
             else:
                 print("💤 لا توجد تذاكر في هذه الدورة.")
-                
+
         except Exception as e:
             print(f"❌ خطأ غير متوقع: {e}")
-            send_alert(f"⚠️ حدث خطأ أثناء التشغيل: {str(e)[:100]}", None)
+            err_png = None
+            try:
+                err_png = page.screenshot(scale="css", full_page=False)
+            except Exception:
+                pass
+            send_alert(f"⚠️ حدث خطأ أثناء التشغيل: {str(e)[:200]}", err_png)
         finally:
             browser.close()
+
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ci", action="store_true", help="تشغيل دورة فحص واحدة (مناسب لـ GitHub Actions)")
-    ap.add_argument("--loop", action="store_true", help="تشغيل حلقة مستمرة (للأجهزة المحلية)")
+    ap.add_argument("--loop", action="store_true", help="تشغيل حلقة مستمرة")
     ap.add_argument("--test-tg", action="store_true", help="اختبار اتصال تيليجرام")
-    
+
     args = ap.parse_args()
-    
+
     if args.test_tg:
         success = tg("sendMessage", {"text": "✅ البوت يعمل ويرسل الرسائل بنجاح!"})
         print("تم" if success else "فشل")
@@ -404,8 +580,8 @@ def main():
             print(f"⏳ انتظار {INTERVAL_SECONDS} ثانية...")
             time.sleep(INTERVAL_SECONDS)
     else:
-        # الوضع الافتراضي هو CI (فحص واحد)
         run_check()
+
 
 if __name__ == "__main__":
     main()
