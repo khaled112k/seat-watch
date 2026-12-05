@@ -1,39 +1,41 @@
-name: Seat Watch
+name: Webook Seat Monitor (Hilal L1-L13)
 
 on:
   schedule:
-    - cron: "*/10 * * * *"   # كل 10 دقائق
-  workflow_dispatch:
+    - cron: "*/1 * * * *"  # تشغيل كل دقيقة
+  workflow_dispatch:       # تشغيل يدوي للاختبار
+
+concurrency:
+  group: webook-monitor
+  cancel-in-progress: true # إلغاء التشغيل السابق إذا تأخر الجديد
 
 jobs:
-  watch:
+  monitor:
     runs-on: ubuntu-latest
+    timeout-minutes: 5 # مهلة قصيرة لتجنب استهلاك الدقائق
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout Code
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-          cache: "pip"
+          python-version: '3.12'
 
-      - name: Install deps
+      - name: Install Dependencies
         run: |
-          pip install -r requirements.txt
-          python -m playwright install --with-deps chromium
+          pip install playwright pillow
+          playwright install --with-deps chromium
 
-      - name: Run watcher
+      - name: Run Monitor Script
         env:
-          TARGET_URL:       ${{ secrets.TARGET_URL }}
-          CAPTCHA_API_KEY:  ${{ secrets.CAPTCHA_API_KEY }}
-          TG_TOKEN:         ${{ secrets.TG_TOKEN }}
-          TG_CHAT:          ${{ secrets.TG_CHAT_ID }}
-        run: python watch.py
-
-      - name: Persist state
-        uses: actions/upload-artifact@v4
-        with:
-          name: state
-          path: |
-            state.json
-            regions_state.json
-            ref_*.png
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          WEBOOK_STATE: ${{ secrets.WEBOOK_STATE }}
+          CAPTCHA_API_KEY: ${{ secrets.CAPTCHA_API_KEY }}
+          # إعدادات البروكسي إن وجدت (اختياري)
+          PROXY_SERVER: ${{ secrets.PROXY_SERVER }}
+          PROXY_USERNAME: ${{ secrets.PROXY_USERNAME }}
+          PROXY_PASSWORD: ${{ secrets.PROXY_PASSWORD }}
+          EVENT_URL: "https://webook.com/ar/SA/RUH/sports-event/events/rsl-26-27-nassr-vs-al-hilal-m7g1a8l6z5/book"
+        run: python watch_local.py --ci
