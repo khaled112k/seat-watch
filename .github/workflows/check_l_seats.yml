@@ -1,0 +1,57 @@
+name: Check L Sections Availability (Webook)
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      hover_points_json:
+        description: 'مثال: [{"name":"yellow_near_L10_L7","x":700,"y":520}]'
+        required: false
+        default: "[]"
+      available_seat_summary:
+        description: "اتركه فارغاً إذا لا توجد مقاعد، أو اكتب مثلاً: مربع L9 | الفئة"
+        required: false
+        default: ""
+
+jobs:
+  inspect-l-seats:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies & Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Run L sections availability inspection
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PW_STORAGE_STATE_B64: ${{ secrets.PW_STORAGE_STATE_B64 }}
+          CAPTCHA_TOKEN: ${{ secrets.CAPTCHA_TOKEN }}
+          PROXY_SERVER: ${{ secrets.PROXY_SERVER }}
+          PROXY_USERNAME: ${{ secrets.PROXY_USERNAME }}
+          PROXY_PASSWORD: ${{ secrets.PROXY_PASSWORD }}
+          HOVER_POINTS_JSON: ${{ inputs.hover_points_json || '[]' }}
+          AVAILABLE_SEAT_SUMMARY: ${{ inputs.available_seat_summary || '' }}
+        run: python check_seats.py
+
+      - name: Upload L-section screenshots for inspection
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: l-sections-screenshots-${{ github.run_id }}
+          path: artifacts/*.png
+          retention-days: 2
