@@ -56,7 +56,9 @@ jobs:
           # مدة عشوائية بين 4 و 5 ساعات
           export RUN_MINUTES=$(( 240 + RANDOM % 60 ))
           echo "مدة التشغيل: $RUN_MINUTES دقيقة"
+          T0=$(date +%s)
           xvfb-run -a python bot.py || true
+          echo "RAN_SECONDS=$(( $(date +%s) - T0 ))" >> "$GITHUB_ENV"
 
       - name: حفظ الحالة
         if: always()
@@ -72,7 +74,9 @@ jobs:
         run: |
           END=$(grep -E '^ساعة_النهاية' settings.txt | cut -d= -f2 | tr -d ' ')
           NOW=$(TZ=Asia/Riyadh date +%H | sed 's/^0//')
-          if [ "${NOW:-0}" -lt "$END" ]; then
+          if [ "${RAN_SECONDS:-0}" -lt 1200 ]; then
+            echo "البوت وقف بسرعة (${RAN_SECONDS:-0} ثانية) — ما نعيد التشغيل عشان ما يدخل في حلقة"
+          elif [ "${NOW:-0}" -lt "$END" ]; then
             echo "نشغّل دورة جديدة"
             gh workflow run watch.yml --ref "${{ github.ref_name }}"
           else
