@@ -34,7 +34,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(HERE, "state.json")
 
 TWOCAPTCHA_API_KEY = os.environ.get("TWOCAPTCHA_API_KEY", "").strip()
-TURNSTILE_RE = re.compile(r"turnstile|cf-turnstile|challenges\.cloudflare\.com/turnstile|فحص أمني سريع", re.I)
+TURNSTILE_RE = re.compile(
+    r"turnstile|cf-turnstile|challenges\.cloudflare\.com/turnstile|فحص أمني سريع|quick security check|verify you are human",
+    re.I,
+)
 
 COOKIE_DISMISS_JS = """() => {
   const words = ['accept', 'agree', 'allow', 'close', 'got it', 'ok', 'موافق', 'قبول', 'إغلاق', 'حسناً', 'حسنا'];
@@ -50,23 +53,46 @@ COOKIE_DISMISS_JS = """() => {
 }"""
 
 TURNSTILE_SITEKEY_JS = """() => {
-  const el = document.querySelector('[data-sitekey], .cf-turnstile, iframe[src*="turnstile"]');
-  if (el) {
-    const k = el.getAttribute('data-sitekey') || new URL(el.src || 'http://x', location.href).searchParams.get('sitekey');
-    if (k) return k;
+  const selectors = [
+    '[data-sitekey]',
+    '.cf-turnstile',
+    '[id*="turnstile"]',
+    '[class*="turnstile"]',
+    'iframe[src*="turnstile"]'
+  ];
+  for (const sel of selectors) {
+    for (const el of document.querySelectorAll(sel)) {
+      const k = el.getAttribute('data-sitekey');
+      if (k && k.trim()) return k.trim();
+      const src = el.getAttribute('src') || el.getAttribute('data-src') || '';
+      if (src) {
+        try {
+          const u = new URL(src, location.href);
+          const qk = u.searchParams.get('sitekey') || u.searchParams.get('k');
+          if (qk && qk.trim()) return qk.trim();
+          const m = src.match(/\\/turnstile\\/v0\\/(?:api\\.js|b|h)\\/[^/]+\\/([^/?#]+)/i) || src.match(/[?&](?:sitekey|k)=([^&]+)/i);
+          if (m && m[1]) return decodeURIComponent(m[1]).trim();
+        } catch (_) {}
+      }
+    }
   }
-  for (const f of document.querySelectorAll('iframe')) {
+  for (const sc of document.querySelectorAll('script[src]')) {
+    const src = sc.getAttribute('src') || '';
     try {
-      const m = (f.src || '').match(/[?&](?:sitekey|k)=([^&]+)/i);
-      if (m) return decodeURIComponent(m[1]);
+      const qk = new URL(src, location.href).searchParams.get('sitekey');
+      if (qk && qk.trim()) return qk.trim();
     } catch (_) {}
   }
+  const html = document.documentElement ? document.documentElement.innerHTML : '';
+  const mKey = html.match(/["']?data-sitekey["']?\s*[:=]\s*["']([0-9A-Za-z_-]{10,})["']/i)
+    || html.match(/["']?sitekey["']?\s*[:=]\s*["'](0x[0-9A-Za-z_-]{8,})["']/i);
+  if (mKey && mKey[1]) return mKey[1].trim();
   return null;
 }"""
 
 TURNSTILE_INJECT_JS = """(token) => {
   let applied = false;
-  for (const inp of document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]')) {
+  for (const inp of document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"], input[name*="turnstile"]')) {
     inp.value = token;
     inp.dispatchEvent(new Event('input', {bubbles: true}));
     inp.dispatchEvent(new Event('change', {bubbles: true}));
@@ -138,21 +164,66 @@ def has_turnstile(page):
     """يتحقق من وجود تحدي Turnstile في الصفحة أو إطاراتها."""
     try:
         title = page.title()
-        html = page.content()[:8000]
-        body = (page.locator("body").inner_text(timeout=3000) or "")[:800]
+        html = page.content()[:12000]
+        body = (page.locator("body").inner_text(timeout=3000) or "")[:1200]
     except Exception:
         title, html, body = "", "", ""
     if TURNSTILE_RE.search(title + " " + body + " " + html):
         return True
     for fr in page_frames(page):
         try:
-            if "turnstile" in (fr.url or "").lower():
+            f_url = (fr.url or "").lower()
+            if "turnstile" in f_url or "challenges.cloudflare.com" in f_url:
                 return True
-            if TURNSTILE_RE.search(fr.content()[:4000]):
+            if TURNSTILE_RE.search(fr.content()[:6000]):
                 return True
         except Exception:
             continue
     return False
+
+
+def click_turnstile_checkbox(page):
+    """يحاول النقر الفعلي على مربع التحقق في Turnstile (في الصفحة أو داخل إطار/نافذة التحقق)."""
+    clicked = False
+    for fr in page_frames(page):
+        for loc_fn in (
+            lambda f=fr: f.locator('input[type="checkbox"]'),
+            lambda f=fr: f.get_by_role("checkbox"),
+            lambda f=fr: f.locator('.cb-i, .cb-lb, [class*="checkbox"], label'),
+        ):
+            try:
+                loc = loc_fn()
+                cnt = loc.count()
+                for i in range(min(cnt, 5)):
+                    el = loc.nth(i)
+                    if el.is_visible(timeout=400):
+                        box = el.bounding_box(timeout=500)
+                        if box and box["width"] > 5 and box["height"] > 5:
+                            page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                            clicked = True
+                            break
+                if clicked:
+                    break
+            except Exception:
+                continue
+        if clicked:
+            break
+
+    if not clicked:
+        for sel in ('[data-sitekey]', '.cf-turnstile', '[id*="turnstile"]', 'iframe[src*="turnstile"]', 'iframe[src*="cloudflare"]'):
+            try:
+                loc = page.locator(sel).first
+                if loc.is_visible(timeout=500):
+                    box = loc.bounding_box(timeout=600)
+                    if box and box["width"] >= 40 and box["height"] >= 20:
+                        click_x = box["x"] + min(28.0, box["width"] * 0.12)
+                        click_y = box["y"] + box["height"] * 0.5
+                        page.mouse.click(click_x, click_y)
+                        clicked = True
+                        break
+            except Exception:
+                continue
+    return clicked
 
 
 def solve_turnstile_if_present(page, fallback_url):
@@ -169,7 +240,7 @@ def solve_turnstile_if_present(page, fallback_url):
         return False
 
     sitekey = None
-    for _ in range(5):
+    for _ in range(6):
         for fr in page_frames(page):
             try:
                 k = fr.evaluate(TURNSTILE_SITEKEY_JS)
@@ -183,7 +254,9 @@ def solve_turnstile_if_present(page, fallback_url):
         page.wait_for_timeout(1000)
 
     if not sitekey:
-        print("تنبيه: تعذر العثور على Turnstile sitekey")
+        print("تنبيه: تعذر العثور على Turnstile sitekey — محاولة نقر مباشر")
+        click_turnstile_checkbox(page)
+        page.wait_for_timeout(2000)
         return False
 
     try:
@@ -195,17 +268,22 @@ def solve_turnstile_if_present(page, fallback_url):
         token = (res or {}).get("code")
     except Exception as e:
         print("فشل حل Turnstile عبر 2Captcha:", e)
+        click_turnstile_checkbox(page)
         return False
 
     if not token:
         print("2Captcha لم يُرجع توكن Turnstile")
         return False
 
+    injected = False
     for fr in page_frames(page):
         try:
-            fr.evaluate(TURNSTILE_INJECT_JS, token)
+            if fr.evaluate(TURNSTILE_INJECT_JS, token):
+                injected = True
         except Exception:
             continue
+    if not injected:
+        click_turnstile_checkbox(page)
     dismiss_cookies_fast(page)
     page.wait_for_timeout(2500)
     return True
@@ -470,9 +548,11 @@ class Watcher:
         self.items_url, self.first_body = None, None
         self.page.goto(self.s["url"], wait_until="domcontentloaded", timeout=90_000)
         self.page.wait_for_timeout(1500)
+        self.close_cookies()
         dismiss_cookies_fast(self.page)
         solved_ts = solve_turnstile_if_present(self.page, self.s["url"])
         if solved_ts:
+            self.close_cookies()
             dismiss_cookies_fast(self.page)
         end = time.time() + timeout
         while time.time() < end:
@@ -482,6 +562,7 @@ class Watcher:
             if not solved_ts and has_turnstile(self.page):
                 solved_ts = True
                 if solve_turnstile_if_present(self.page, self.s["url"]):
+                    self.close_cookies()
                     dismiss_cookies_fast(self.page)
             self.close_cookies()
             self.page.wait_for_timeout(1000)
@@ -622,3 +703,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+```[cite: 11]
