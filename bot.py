@@ -39,7 +39,7 @@ TURNSTILE_RE = re.compile(
     re.I,
 )
 
-COOKIE_DISMISS_JS = """() => {
+COOKIE_DISMISS_JS = r"""() => {
   const words = ['accept', 'agree', 'allow', 'close', 'got it', 'ok', 'موافق', 'قبول', 'إغلاق', 'حسناً', 'حسنا'];
   for (const btn of document.querySelectorAll('button, [role="button"]')) {
     const r = btn.getBoundingClientRect();
@@ -52,7 +52,7 @@ COOKIE_DISMISS_JS = """() => {
   }
 }"""
 
-TURNSTILE_SITEKEY_JS = """() => {
+TURNSTILE_SITEKEY_JS = r"""() => {
   const selectors = [
     '[data-sitekey]',
     '.cf-turnstile',
@@ -70,7 +70,7 @@ TURNSTILE_SITEKEY_JS = """() => {
           const u = new URL(src, location.href);
           const qk = u.searchParams.get('sitekey') || u.searchParams.get('k');
           if (qk && qk.trim()) return qk.trim();
-          const m = src.match(/\\/turnstile\\/v0\\/(?:api\\.js|b|h)\\/[^/]+\\/([^/?#]+)/i) || src.match(/[?&](?:sitekey|k)=([^&]+)/i);
+          const m = src.match(/\/turnstile\/v0\/(?:api\.js|b|h)\/[^/]+\/([^/?#]+)/i) || src.match(/[?&](?:sitekey|k)=([^&]+)/i);
           if (m && m[1]) return decodeURIComponent(m[1]).trim();
         } catch (_) {}
       }
@@ -90,7 +90,7 @@ TURNSTILE_SITEKEY_JS = """() => {
   return null;
 }"""
 
-TURNSTILE_INJECT_JS = """(token) => {
+TURNSTILE_INJECT_JS = r"""(token) => {
   let applied = false;
   for (const inp of document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"], input[name*="turnstile"]')) {
     inp.value = token;
@@ -506,7 +506,7 @@ def load_webook_state(raw):
     return {"cookies": fixed, "origins": origins}
 
 
-JS_FETCH = """async (u) => {
+JS_FETCH = r"""async (u) => {
   const r = await fetch(u, {credentials: 'omit'});
   const b = new Uint8Array(await r.arrayBuffer());
   let s = ''; const C = 0x8000;
@@ -703,4 +703,3 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-```[cite: 11]
