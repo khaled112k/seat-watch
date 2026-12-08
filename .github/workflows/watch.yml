@@ -27,7 +27,7 @@ jobs:
 
       - name: تثبيت Playwright
         run: |
-          pip install playwright==1.49.1
+          pip install playwright==1.49.1 2captcha-python
           python -m playwright install --with-deps chromium
 
       - name: استرجاع آخر حالة
@@ -51,6 +51,10 @@ jobs:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           WEBOOK_STATE: ${{ secrets.WEBOOK_STATE }}
+          TWOCAPTCHA_API_KEY: ${{ secrets.TWOCAPTCHA_API_KEY }}
+          PROXY_SERVER: ${{ secrets.PROXY_SERVER }}
+          PROXY_USERNAME: ${{ secrets.PROXY_USERNAME }}
+          PROXY_PASSWORD: ${{ secrets.PROXY_PASSWORD }}
           HEADLESS: "0"   # متصفح ظاهر داخل شاشة وهمية (أقل عرضة للحظر)
         run: |
           # مدة عشوائية بين 4 و 5 ساعات
@@ -82,3 +86,4 @@ jobs:
           else
             echo "انتهى وقت اليوم"
           fi
+```[cite: 10]
