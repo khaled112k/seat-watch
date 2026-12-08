@@ -39,7 +39,7 @@ VISIBLE_CHALLENGE_RE = re.compile(
     re.I,
 )
 
-# إخفاء بصمة الأتمتة والتقاط sitekey + callback من turnstile.render
+# إخفاء بصمة الأتمتة والتقاط حاوية Turnstile و sitekey و callback لحظة استدعاء turnstile.render
 STEALTH_INIT_JS = r"""() => {
   try {
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
@@ -53,6 +53,11 @@ STEALTH_INIT_JS = r"""() => {
       window.turnstile.__hooked = true;
       const orig = window.turnstile.render.bind(window.turnstile);
       window.turnstile.render = function(container, params) {
+        try {
+          window.__cfTsInfo.container = (typeof container === 'string')
+            ? document.querySelector(container)
+            : container;
+        } catch (_) {}
         if (params && typeof params === 'object') {
           if (params.sitekey) window.__cfTsInfo.sitekey = params.sitekey;
           if (typeof params.callback === 'function') window.__cfTsInfo.callback = params.callback;
@@ -64,7 +69,7 @@ STEALTH_INIT_JS = r"""() => {
       };
       clearInterval(hookTimer);
     }
-  }, 100);
+  }, 50);
   setTimeout(() => clearInterval(hookTimer), 30000);
 }"""
 
@@ -137,12 +142,22 @@ TURNSTILE_INJECT_JS = r"""(token) => {
 }"""
 
 FIND_TURNSTILE_BOX_JS = r"""() => {
+  // 1) الحاوية المباشرة التي استُدعيت فيها turnstile.render(container, ...)
+  const c = window.__cfTsInfo && window.__cfTsInfo.container;
+  if (c && typeof c.getBoundingClientRect === 'function') {
+    const r = c.getBoundingClientRect();
+    if (r.width >= 30 && r.height >= 20 && r.top >= 0 && r.left >= 0) {
+      return {x: r.left, y: r.top, width: r.width, height: r.height, source: 'HOOK_CONTAINER'};
+    }
+  }
+  // 2) البحث المباشر عن عنصر Turnstile في DOM
   for (const el of document.querySelectorAll('[data-sitekey], .cf-turnstile, [id*="cf-chl-widget"], iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"]')) {
     const r = el.getBoundingClientRect();
     if (r.width >= 30 && r.height >= 20 && r.top >= 0 && r.left >= 0) {
       return {x: r.left, y: r.top, width: r.width, height: r.height, source: 'DIRECT'};
     }
   }
+  // 3) تحديد موقع الصندوق هندسياً أسفل عبارة Quick security check
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   let node;
   while ((node = walker.nextNode())) {
@@ -249,38 +264,58 @@ def is_404_page(page):
 def human_click_at(page, x, y):
     """يحرك الفأرة بشكل طبيعي ثم يضغط على الإحداثيات المطلوبة."""
     try:
-        page.mouse.move(x - random.uniform(30, 70), y + random.uniform(-18, 18), steps=random.randint(8, 15))
-        page.wait_for_timeout(random.randint(90, 180))
-        page.mouse.move(x, y, steps=random.randint(5, 10))
-        page.wait_for_timeout(random.randint(70, 140))
+        page.mouse.move(x - random.uniform(35, 75), y + random.uniform(-20, 20), steps=random.randint(10, 18))
+        page.wait_for_timeout(random.randint(100, 190))
+        page.mouse.move(x, y, steps=random.randint(6, 12))
+        page.wait_for_timeout(random.randint(80, 150))
         page.mouse.down()
-        page.wait_for_timeout(random.randint(50, 110))
+        page.wait_for_timeout(random.randint(60, 120))
         page.mouse.up()
         return True
     except Exception:
         return False
 
 
-def click_turnstile_checkbox(page):
-    """يضغط على مربع التحقق 'Verify you are human'."""
+def click_turnstile_checkbox(page, attempt=1):
+    """يضغط على مربع التحقق 'Verify you are human' باستخدام إطار Cloudflare أو إحداثيات الحاوية."""
+    x_offset = 26.0 + ((attempt - 1) % 3) * 5.0
+
+    # الطريقة 1: الحصول على إحداثيات frame_element لإطار challenges.cloudflare.com مباشرة
+    for fr in page_frames(page):
+        u = (fr.url or "").lower()
+        if "challenges.cloudflare.com" in u or "turnstile" in u:
+            try:
+                fe = fr.frame_element()
+                bb = fe.bounding_box()
+                if bb and bb.get("width", 0) >= 30 and bb.get("height", 0) >= 20:
+                    cx = bb["x"] + x_offset
+                    cy = bb["y"] + (bb["height"] * 0.5)
+                    if human_click_at(page, cx, cy):
+                        print(f"[TS] محاولة {attempt}: نقر عبر frame_element عند ({int(cx)}, {int(cy)})")
+                        return True
+            except Exception:
+                pass
+
+    # الطريقة 2: إحداثيات حاوية turnstile.render أو موقعها أسفل العنوان
     try:
         box = page.evaluate(FIND_TURNSTILE_BOX_JS)
         if box and box.get("width", 0) >= 30 and box.get("height", 0) >= 20:
-            cx = box["x"] + 28.0
+            cx = box["x"] + x_offset
             cy = box["y"] + (box["height"] * 0.5)
             if human_click_at(page, cx, cy):
-                print(f"[TS] تم النقر على مربع التحقق ({box.get('source')}) عند ({int(cx)}, {int(cy)})")
+                print(f"[TS] محاولة {attempt}: نقر عبر ({box.get('source')}) عند ({int(cx)}, {int(cy)})")
                 return True
     except Exception as e:
         print("[TS] خطأ في تحديد إحداثيات الصندوق:", e)
 
+    # الطريقة 3: النقر المباشر داخل إطار Cloudflare عبر Playwright locator
     for fr in page_frames(page):
         u = (fr.url or "").lower()
         if "challenges.cloudflare.com" in u or "turnstile" in u:
             try:
                 cb = fr.locator('input[type="checkbox"], .cb-i, label, body').first
-                cb.click(position={"x": 28, "y": 32}, timeout=2000, force=True)
-                print("[TS] تم النقر داخل إطار Cloudflare Turnstile مباشرة")
+                cb.click(position={"x": int(x_offset), "y": 32}, timeout=2000, force=True)
+                print(f"[TS] محاولة {attempt}: نقر داخل إطار Cloudflare مباشرة")
                 return True
             except Exception:
                 continue
@@ -311,7 +346,6 @@ def extract_turnstile_sitekey(page, captured_sitekey=None):
 def solve_with_2captcha(page, fallback_url, captured_sitekey=None):
     """يحل تحدي Turnstile عبر 2Captcha ويحقن التوكن عند ظهور خطأ 600010 أو تعذر التجاوز."""
     if not TWOCAPTCHA_API_KEY:
-        print("[TS] خطأ 600010: Cloudflare رفض بصمة المتصفح الآلي، و TWOCAPTCHA_API_KEY غير مضبوط")
         return False
 
     try:
@@ -653,171 +687,5 @@ class Watcher:
                     continue
 
     def open(self, timeout=120):
-        """يفتح صفحة الحجز، يضغط على مربع التحقق، ويعالج خطأ 600010 تلقائياً إن ظهر."""
-        self.items_url, self.first_body = None, None
-        self._navigate_and_recover_404()
-        self.close_cookies()
-        dismiss_cookies_fast(self.page)
-
-        clicked_once = False
-        used_2captcha = False
-        last_action = 0.0
-        end = time.time() + timeout
-
-        while time.time() < end:
-            if self.items_url:
-                self.loaded_at = time.time()
-                return True
-
-            status = get_turnstile_status(self.page)
-            if status == "600010" and not used_2captcha:
-                print("[TS] تم رصد رمز الخطأ 600010 (رفض Cloudflare للبصمة الآلية)")
-                used_2captcha = True
-                solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey)
-            elif status == "VISIBLE" and not clicked_once and (time.time() - last_action >= 3.0):
-                last_action = time.time()
-                clicked_once = click_turnstile_checkbox(self.page)
-            elif status == "VISIBLE" and clicked_once and not used_2captcha and (time.time() - last_action >= 9.0):
-                used_2captcha = True
-                solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey)
-
-            self.page.wait_for_timeout(1000)
-        return False
-
-    def close_cookies(self):
-        for label in ("Reject all non-essential", "رفض جميع غير الضرورية", "رفض غير الضرورية",
-                      "Reject all", "رفض الكل", "Accept all", "قبول الكل"):
-            try:
-                btn = self.page.get_by_role("button", name=label, exact=False).first
-                if btn.is_visible(timeout=300):
-                    btn.click(timeout=2000)
-                    return True
-            except Exception:
-                pass
-        return False
-
-    def chart_frame(self):
-        for fr in self.page.frames:
-            if "seatcloud.com" in fr.url:
-                return fr
-        return None
-
-    def fetch_items(self):
-        if self.first_body is not None:
-            body, self.first_body = self.first_body, None
-            return 200, decode_items(body, event_key_from_url(self.items_url))
-        url = fresh_trace_url(self.items_url)
-        fr = self.chart_frame()
-        if fr is not None:
-            res = fr.evaluate(JS_FETCH, url)
-            status, body = res["status"], base64.b64decode(res["b64"])
-        else:
-            r = self.ctx.request.get(url, headers={"referer": "https://chart.seatcloud.com/"})
-            status, body = r.status, r.body()
-        if status != 200:
-            return status, None
-        return 200, decode_items(body, event_key_from_url(url))
-
-    def screenshot(self):
-        try:
-            return self.page.screenshot(type="png")
-        except Exception:
-            return None
-
-    def close(self):
-        try:
-            self.browser.close()
-        except Exception:
-            pass
-
-
-# ───────────────────────── الخطوة 6: الحلقة الرئيسية ─────────────────────────
-def in_window(s, now=None):
-    h = (now or datetime.now(RIYADH)).hour
-    return s["start_hour"] <= h < s["end_hour"]
-
-
-def main():
-    try:
-        from patchright.sync_api import sync_playwright
-        is_patchright = True
-        print("محرك المتصفح: Patchright (تخفي CDP نشط)")
-    except ImportError:
-        from playwright.sync_api import sync_playwright
-        is_patchright = False
-        print("محرك المتصفح: Playwright القياسي")
-
-    s = load_settings()
-    headless = os.environ.get("HEADLESS", "1") != "0"
-    run_minutes = float(os.environ.get("RUN_MINUTES", "0"))
-    stop_at = time.time() + run_minutes * 60 if run_minutes else float("inf")
-    refresh_every = lambda: random.uniform(8 * 60, 9.5 * 60)
-
-    if not in_window(s):
-        print("خارج وقت المراقبة، خروج.")
-        return
-
-    state = load_state()
-    print(f"مراقبة: {'الكل' if s['watch_all'] else ','.join(sorted(s['sections']))}")
-    if PROXY_CFG:
-        print(f"البروكسي: {PROXY_CFG['server']}")
-
-    with sync_playwright() as pw:
-        w = None
-        fails = 0
-        next_refresh = 0
-        summary_sent = False
-        try:
-            w = Watcher(pw, s, headless, is_patchright=is_patchright)
-            while time.time() < stop_at and in_window(s):
-                if w.items_url is None or time.time() >= next_refresh:
-                    if not w.open():
-                        fails += 1
-                        shot = w.screenshot()
-                        msg = f"⚠️ seat-watch: ما تحمّلت خريطة المقاعد (محاولة {fails}). يمكن فحص أمان Cloudflare أو انتهت كوكيز ويبوك."
-                        if fails in (1, 3) or fails % 10 == 0:
-                            tg_photo(shot, msg) if shot else tg_text(msg)
-                        time.sleep(min(60 * fails, 600))
-                        continue
-                    if fails >= 1:
-                        tg_text("✅ seat-watch: رجعت الخريطة تشتغل.")
-                    fails = 0
-                    next_refresh = time.time() + refresh_every()
-
-                try:
-                    status, items = w.fetch_items()
-                except Exception as e:
-                    print("خطأ في الجلب:", e)
-                    status, items = -1, None
-                if items is None:
-                    print("status", status, "→ تجديد الصفحة")
-                    next_refresh = 0
-                    continue
-
-                counts = count_by_section(items)
-                if not summary_sent and s["start_summary"]:
-                    for m in summary_texts(s, counts):
-                        tg_text(m)
-                    summary_sent = True
-                drops = find_new_drops(counts, state, s, time.time())
-                save_state(state)
-                stamp = datetime.now(RIYADH).strftime("%H:%M:%S")
-                print(f"{stamp} متاح {sum(counts.values())} في {sum(1 for v in counts.values() if v)} مربع"
-                      + (f" | تنبيه: {drops}" if drops else ""))
-                if drops:
-                    text = alert_text(s, drops)
-                    shot = w.screenshot() if s["photo"] else None
-                    tg_photo(shot, text) if shot else tg_text(text)
-
-                time.sleep(s["interval"] * random.uniform(0.85, 1.15))
-        except Exception as e:
-            tg_text(f"⚠️ seat-watch توقف بخطأ: {e}")
-            raise
-        finally:
-            save_state(state)
-            if w:
-                w.close()
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+        """يفتح صفحة الحجز، ينتظر اكتمال رسم Turnstile ثم يضغط على مربع التحقق ويكرر المحاولة عند الحاجة."""
+        self.items_url, self.first_body = None,
