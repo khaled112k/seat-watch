@@ -35,11 +35,11 @@ STATE_FILE = os.path.join(HERE, "state.json")
 
 TWOCAPTCHA_API_KEY = os.environ.get("TWOCAPTCHA_API_KEY", "").strip()
 VISIBLE_CHALLENGE_RE = re.compile(
-    r"فحص أمني سريع|quick security check|verify you are human|تحقق أنك إنسان",
+    r"فحص أمني سريع|quick security check|verify you are human|تحقق أنك إنسان|600010",
     re.I,
 )
 
-# إخفاء بصمة الأتمتة الأساسية دون لمس كائنات Next.js
+# إخفاء بصمة الأتمتة والتقاط sitekey + callback من turnstile.render
 STEALTH_INIT_JS = r"""() => {
   try {
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
@@ -47,7 +47,6 @@ STEALTH_INIT_JS = r"""() => {
   try {
     if (!window.chrome) window.chrome = { runtime: {} };
   } catch (_) {}
-  // مراقبة آمنة لدالة turnstile.render لالتقاط sitekey و callback عند استدعائها
   window.__cfTsInfo = window.__cfTsInfo || {};
   const hookTimer = setInterval(() => {
     if (window.turnstile && typeof window.turnstile.render === 'function' && !window.turnstile.__hooked) {
@@ -65,7 +64,7 @@ STEALTH_INIT_JS = r"""() => {
       };
       clearInterval(hookTimer);
     }
-  }, 150);
+  }, 100);
   setTimeout(() => clearInterval(hookTimer), 30000);
 }"""
 
@@ -138,14 +137,12 @@ TURNSTILE_INJECT_JS = r"""(token) => {
 }"""
 
 FIND_TURNSTILE_BOX_JS = r"""() => {
-  // 1) البحث المباشر عن حاوية Turnstile
   for (const el of document.querySelectorAll('[data-sitekey], .cf-turnstile, [id*="cf-chl-widget"], iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"]')) {
     const r = el.getBoundingClientRect();
     if (r.width >= 30 && r.height >= 20 && r.top >= 0 && r.left >= 0) {
       return {x: r.left, y: r.top, width: r.width, height: r.height, source: 'DIRECT'};
     }
   }
-  // 2) تحديد موضع صندوق التحقق هندسياً أسفل عنوان "Quick security check before you pick your seats"
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   let node;
   while ((node = walker.nextNode())) {
@@ -223,19 +220,21 @@ def page_frames(page):
     return out
 
 
-def has_visible_turnstile(page):
-    """يتحقق من ظهور صندوق التحقق فعلياً على الشاشة."""
+def get_turnstile_status(page):
+    """يرجع ('600010' إذا رفض Cloudflare المتصفح، 'VISIBLE' إذا الصندوق ظاهر، أو None)."""
     try:
-        body = (page.locator("body").inner_text(timeout=2500) or "")[:2000]
+        body = (page.locator("body").inner_text(timeout=2000) or "")[:2000]
+        if "600010" in body:
+            return "600010"
         if VISIBLE_CHALLENGE_RE.search(body):
-            return True
+            return "VISIBLE"
     except Exception:
         pass
     for fr in page_frames(page):
         u = (fr.url or "").lower()
         if "challenges.cloudflare.com" in u or "turnstile" in u:
-            return True
-    return False
+            return "VISIBLE"
+    return None
 
 
 def is_404_page(page):
@@ -263,8 +262,7 @@ def human_click_at(page, x, y):
 
 
 def click_turnstile_checkbox(page):
-    """يضغط على مربع التحقق 'Verify you are human' متجاوزاً قيود Closed Shadow DOM."""
-    # الطريقة 1: تحديد موقع الصندوق هندسياً تحت عبارة Quick security check والضغط بإحداثيات الشاشة الحقيقية
+    """يضغط على مربع التحقق 'Verify you are human'."""
     try:
         box = page.evaluate(FIND_TURNSTILE_BOX_JS)
         if box and box.get("width", 0) >= 30 and box.get("height", 0) >= 20:
@@ -276,7 +274,6 @@ def click_turnstile_checkbox(page):
     except Exception as e:
         print("[TS] خطأ في تحديد إحداثيات الصندوق:", e)
 
-    # الطريقة 2: الدخول مباشرة إلى إطار challenges.cloudflare.com في page.frames والنقر داخله
     for fr in page_frames(page):
         u = (fr.url or "").lower()
         if "challenges.cloudflare.com" in u or "turnstile" in u:
@@ -290,8 +287,10 @@ def click_turnstile_checkbox(page):
     return False
 
 
-def extract_turnstile_sitekey(page):
-    """يستخرج sitekey سواء من رابط إطار Cloudflare في page.frames أو من الـ hook أو HTML."""
+def extract_turnstile_sitekey(page, captured_sitekey=None):
+    """يستخرج sitekey من الشبكة أو رابط إطار Cloudflare أو hook الصفحة."""
+    if captured_sitekey:
+        return captured_sitekey
     for fr in page_frames(page):
         u = fr.url or ""
         if "challenges.cloudflare.com" in u or "turnstile" in u:
@@ -309,41 +308,28 @@ def extract_turnstile_sitekey(page):
     return None
 
 
-def solve_turnstile_if_present(page, fallback_url, try_2captcha=True):
-    """يضغط على مربع التحقق في Turnstile، ويستخدم 2Captcha إذا لم يُفتح بالضغط المباشر."""
-    if not has_visible_turnstile(page):
-        return False
-
-    clicked = click_turnstile_checkbox(page)
-    if clicked:
-        page.wait_for_timeout(4500)
-        if not has_visible_turnstile(page):
-            print("[TS] تم تجاوز التحقق بنجاح عبر النقر المباشر!")
-            return True
-
-    if not try_2captcha:
-        return clicked
-
+def solve_with_2captcha(page, fallback_url, captured_sitekey=None):
+    """يحل تحدي Turnstile عبر 2Captcha ويحقن التوكن عند ظهور خطأ 600010 أو تعذر التجاوز."""
     if not TWOCAPTCHA_API_KEY:
-        print("[TS] تنبيه: النقر وحده لم يكفِ و TWOCAPTCHA_API_KEY غير مضبوط في Secrets")
-        return clicked
+        print("[TS] خطأ 600010: Cloudflare رفض بصمة المتصفح الآلي، و TWOCAPTCHA_API_KEY غير مضبوط")
+        return False
 
     try:
         from twocaptcha import TwoCaptcha
     except ImportError:
-        print("[TS] تنبيه: مكتبة 2captcha-python غير مثبتة")
-        return clicked
+        print("[TS] تنبيه: مكتبة 2captcha-python غير مثبتة في requirements.txt")
+        return False
 
     sitekey = None
     for _ in range(4):
-        sitekey = extract_turnstile_sitekey(page)
+        sitekey = extract_turnstile_sitekey(page, captured_sitekey)
         if sitekey:
             break
         page.wait_for_timeout(800)
 
     if not sitekey:
         print("[TS] تعذر استخراج sitekey لـ 2Captcha")
-        return clicked
+        return False
 
     print(f"[TS] إرسال التحدي إلى 2Captcha (sitekey={sitekey[:12]}...)...")
     try:
@@ -355,13 +341,13 @@ def solve_turnstile_if_present(page, fallback_url, try_2captcha=True):
         token = (res or {}).get("code")
     except Exception as e:
         print("[TS] فشل 2Captcha:", e)
-        return clicked
+        return False
 
     if not token:
         print("[TS] 2Captcha لم يُرجع توكن")
-        return clicked
+        return False
 
-    print("[TS] تم استلام توكن 2Captcha، جاري الحقن...")
+    print("[TS] تم استلام توكن 2Captcha، جاري الحقن وتفعيل callback...")
     for fr in page_frames(page):
         try:
             fr.evaluate(TURNSTILE_INJECT_JS, token)
@@ -403,13 +389,11 @@ def load_settings(path=os.path.join(HERE, "settings.txt")):
 
 # ───────────────────────── الخطوة 2: فك بيانات seatcloud ─────────────────────────
 def event_key_from_url(items_url):
-    """اسم الحدث من الرابط: .../event/al-nassr-vs-al-hilal/items → al-nassr-vs-al-hilal"""
     path = urllib.parse.urlparse(items_url).path
     return path.split("/event/", 1)[1].split("/", 1)[0]
 
 
 def decode_items(body: bytes, event_key: str):
-    """الرد = gzip(JSON) معمول له XOR بمفتاح = اسم الحدث يتكرر."""
     if body[:1] in (b"[", b"{"):
         return json.loads(body)
     key = event_key.encode()
@@ -418,7 +402,6 @@ def decode_items(body: bytes, event_key: str):
 
 
 def count_by_section(items):
-    """{المربع: عدد المتاح}"""
     out = {}
     for it in items:
         sec = str(it.get("section") or "?").strip().upper()
@@ -428,7 +411,6 @@ def count_by_section(items):
 
 
 def fresh_trace_url(items_url):
-    """يغيّر trace_id لكل طلب جديد مثل ما يسوي الموقع."""
     u = urllib.parse.urlparse(items_url)
     q = urllib.parse.parse_qsl(u.query, keep_blank_values=True)
     tid = f"{int(time.time()*1000)}-" + "".join(random.choices(string.ascii_lowercase + string.digits, k=11))
@@ -589,13 +571,14 @@ JS_FETCH = r"""async (u) => {
 
 
 class Watcher:
-    def __init__(self, pw, settings, headless):
+    def __init__(self, pw, settings, headless, is_patchright=False):
         self.s = settings
         launch = dict(
             headless=headless,
             args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
-            ignore_default_args=["--enable-automation"],
         )
+        if not is_patchright:
+            launch["ignore_default_args"] = ["--enable-automation"]
         if PROXY_CFG:
             launch["proxy"] = PROXY_CFG
         try:
@@ -604,23 +587,36 @@ class Watcher:
             self.browser = pw.chromium.launch(**launch)
 
         storage = load_webook_state(os.environ.get("WEBOOK_STATE", ""))
-        clean_ua = (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        )
-        self.ctx = self.browser.new_context(
+        ctx_kwargs = dict(
             storage_state=storage,
             viewport={"width": 1400, "height": 1000},
             locale="ar-SA",
             timezone_id="Asia/Riyadh",
-            user_agent=clean_ua,
         )
+        if not is_patchright:
+            ctx_kwargs["user_agent"] = (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            )
+        self.ctx = self.browser.new_context(**ctx_kwargs)
         self.ctx.add_init_script(STEALTH_INIT_JS)
         self.page = self.ctx.new_page()
         self.items_url = None
         self.first_body = None
+        self.captured_sitekey = None
         self.loaded_at = 0
         self.page.on("response", self._on_response)
+        self.page.on("request", self._on_request)
+
+    def _on_request(self, req):
+        try:
+            u = req.url
+            if "challenges.cloudflare.com" in u or "turnstile" in u:
+                m = re.search(r"/(0x[0-9A-Za-z_-]{12,})(?:/|$|\?)", u)
+                if m:
+                    self.captured_sitekey = m.group(1)
+        except Exception:
+            pass
 
     def _on_response(self, resp):
         try:
@@ -631,7 +627,6 @@ class Watcher:
             pass
 
     def _navigate_and_recover_404(self):
-        """يفتح رابط الحجز، ولو فتح /book مباشرة وأعطى 404 يفتح صفحة المباراة ثم يضغط احجز الآن."""
         target = self.s["url"]
         self.page.goto(target, wait_until="domcontentloaded", timeout=90_000)
         self.page.wait_for_timeout(2000)
@@ -658,35 +653,38 @@ class Watcher:
                     continue
 
     def open(self, timeout=120):
-        """يفتح صفحة الحجز، يغلق شريط الكوكيز، يضغط/يحل Turnstile إن ظهرت، ويستنى طلب items."""
+        """يفتح صفحة الحجز، يضغط على مربع التحقق، ويعالج خطأ 600010 تلقائياً إن ظهر."""
         self.items_url, self.first_body = None, None
         self._navigate_and_recover_404()
         self.close_cookies()
         dismiss_cookies_fast(self.page)
 
-        attempts = 0
-        last_ts_attempt = 0.0
+        clicked_once = False
         used_2captcha = False
+        last_action = 0.0
         end = time.time() + timeout
+
         while time.time() < end:
             if self.items_url:
                 self.loaded_at = time.time()
                 return True
-            if has_visible_turnstile(self.page) and (time.time() - last_ts_attempt >= 6.0):
-                attempts += 1
-                last_ts_attempt = time.time()
-                allow_2cap = (attempts >= 2) and (not used_2captcha)
-                solve_turnstile_if_present(self.page, self.s["url"], try_2captcha=allow_2cap)
-                if allow_2cap:
-                    used_2captcha = True
-                if self.items_url:
-                    self.loaded_at = time.time()
-                    return True
+
+            status = get_turnstile_status(self.page)
+            if status == "600010" and not used_2captcha:
+                print("[TS] تم رصد رمز الخطأ 600010 (رفض Cloudflare للبصمة الآلية)")
+                used_2captcha = True
+                solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey)
+            elif status == "VISIBLE" and not clicked_once and (time.time() - last_action >= 3.0):
+                last_action = time.time()
+                clicked_once = click_turnstile_checkbox(self.page)
+            elif status == "VISIBLE" and clicked_once and not used_2captcha and (time.time() - last_action >= 9.0):
+                used_2captcha = True
+                solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey)
+
             self.page.wait_for_timeout(1000)
         return False
 
     def close_cookies(self):
-        """يغلق نافذة الكوكيز فقط."""
         for label in ("Reject all non-essential", "رفض جميع غير الضرورية", "رفض غير الضرورية",
                       "Reject all", "رفض الكل", "Accept all", "قبول الكل"):
             try:
@@ -740,7 +738,14 @@ def in_window(s, now=None):
 
 
 def main():
-    from playwright.sync_api import sync_playwright
+    try:
+        from patchright.sync_api import sync_playwright
+        is_patchright = True
+        print("محرك المتصفح: Patchright (تخفي CDP نشط)")
+    except ImportError:
+        from playwright.sync_api import sync_playwright
+        is_patchright = False
+        print("محرك المتصفح: Playwright القياسي")
 
     s = load_settings()
     headless = os.environ.get("HEADLESS", "1") != "0"
@@ -763,7 +768,7 @@ def main():
         next_refresh = 0
         summary_sent = False
         try:
-            w = Watcher(pw, s, headless)
+            w = Watcher(pw, s, headless, is_patchright=is_patchright)
             while time.time() < stop_at and in_window(s):
                 if w.items_url is None or time.time() >= next_refresh:
                     if not w.open():
