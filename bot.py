@@ -56,6 +56,7 @@ def load_settings(path=os.path.join(HERE, "settings.txt")):
         "repeat_gap_min": float(raw.get("منع_التكرار_دقيقة", "30")),
         "min_increase": int(raw.get("تنبيه_عند_زيادة", "0")),
         "photo": raw.get("صورة_مع_التنبيه", "نعم").strip() in ("نعم", "yes", "1", "true"),
+        "start_summary": raw.get("ملخص_عند_البداية", "نعم").strip() in ("نعم", "yes", "1", "true"),
     }
 
 
@@ -187,6 +188,26 @@ def tg_photo(png: bytes, caption):
         tg_text(caption)
 
 
+def summary_texts(settings, counts):
+    """رسالة البداية: المتاح الحين في المربعات المراقبة (مقسّمة لو طويلة)."""
+    secs = counts if settings["watch_all"] else {k: counts.get(k, 0) for k in settings["sections"]}
+    rows = sorted(secs.items(), key=lambda kv: (-kv[1], kv[0]))
+    avail = [(k, v) for k, v in rows if v > 0]
+    empty = [k for k, v in rows if v == 0]
+    head = [f"✅ seat-watch بدأ المراقبة — {settings['name']}",
+            f"المتاح الحين: {sum(v for _, v in avail)} تذكرة في {len(avail)} مربع", ""]
+    body = [f"{k}: {v}" for k, v in avail]
+    if empty:
+        body += ["", "مربعات بدون تذاكر: " + "، ".join(empty)]
+    msgs, cur = [], "\n".join(head)
+    for line in body:
+        if len(cur) + len(line) + 1 > 3800:
+            msgs.append(cur); cur = ""
+        cur += "\n" + line
+    msgs.append(cur)
+    return msgs
+
+
 def alert_text(settings, drops):
     match_url = settings["url"].rsplit("/book", 1)[0]
     lines = [f"🎟 {settings['name']}", "تم طرح تذاكر", "", "المربعات المطروحة:"]
@@ -196,6 +217,35 @@ def alert_text(settings, drops):
 
 
 # ───────────────────────── الخطوة 5: المتصفح ─────────────────────────
+SAMESITE = {"strict": "Strict", "lax": "Lax", "none": "None", "no_restriction": "None", "unspecified": "Lax"}
+
+
+def load_webook_state(raw):
+    """يقبل ملف Playwright أو كوكيز مصدّرة من Cookie-Editor ويحوّلها للصيغة الصحيحة."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except Exception:
+        print("WEBOOK_STATE غير صالح، نكمل بدونه")
+        return None
+    cookies = data if isinstance(data, list) else data.get("cookies", [])
+    origins = [] if isinstance(data, list) else data.get("origins", [])
+    fixed = []
+    for c in cookies:
+        if not c.get("name") or "value" not in c or not c.get("domain"):
+            continue
+        ck = {"name": c["name"], "value": str(c["value"]), "domain": c["domain"], "path": c.get("path") or "/",
+              "httpOnly": bool(c.get("httpOnly", False)), "secure": bool(c.get("secure", False)),
+              "sameSite": SAMESITE.get(str(c.get("sameSite") or "lax").lower(), "Lax")}
+        exp = c.get("expires", c.get("expirationDate"))
+        ck["expires"] = float(exp) if exp not in (None, "", -1) and not c.get("session") else -1
+        if ck["sameSite"] == "None":
+            ck["secure"] = True
+        fixed.append(ck)
+    return {"cookies": fixed, "origins": origins}
+
 JS_FETCH = """async (u) => {
   const r = await fetch(u, {credentials: 'omit'});
   const b = new Uint8Array(await r.arrayBuffer());
@@ -214,15 +264,7 @@ class Watcher:
         except Exception:
             self.browser = pw.chromium.launch(**launch)
 
-        storage = None
-        st = os.environ.get("WEBOOK_STATE", "").strip()
-        if st:
-            try:
-                storage = json.loads(st)
-                if isinstance(storage, list):  # لو كانت قائمة كوكيز بس
-                    storage = {"cookies": storage, "origins": []}
-            except Exception:
-                print("WEBOOK_STATE غير صالح، نكمل بدونه")
+        storage = load_webook_state(os.environ.get("WEBOOK_STATE", ""))
         self.ctx = self.browser.new_context(storage_state=storage, viewport={"width": 1400, "height": 1000},
                                             locale="ar-SA", timezone_id="Asia/Riyadh")
         self.page = self.ctx.new_page()
@@ -310,10 +352,12 @@ def main():
     print(f"مراقبة: {'الكل' if s['watch_all'] else ','.join(sorted(s['sections']))}")
 
     with sync_playwright() as pw:
-        w = Watcher(pw, s, headless)
+        w = None
         fails = 0
         next_refresh = 0
+        summary_sent = False
         try:
+            w = Watcher(pw, s, headless)
             while time.time() < stop_at and in_window(s):
                 # (أ) فتح أو تجديد الصفحة عشان hold_token جديد
                 if w.items_url is None or time.time() >= next_refresh:
@@ -343,6 +387,10 @@ def main():
 
                 # (ج) المقارنة والتنبيه
                 counts = count_by_section(items)
+                if not summary_sent and s["start_summary"]:
+                    for m in summary_texts(s, counts):
+                        tg_text(m)
+                    summary_sent = True
                 drops = find_new_drops(counts, state, s, time.time())
                 save_state(state)
                 stamp = datetime.now(RIYADH).strftime("%H:%M:%S")
@@ -359,7 +407,8 @@ def main():
             raise
         finally:
             save_state(state)
-            w.close()
+            if w:
+                w.close()
 
 
 if __name__ == "__main__":
