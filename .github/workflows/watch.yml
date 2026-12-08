@@ -1,41 +1,80 @@
-name: Webook Seat Monitor (Hilal L1-L13)
+name: seat-watch
 
 on:
+  workflow_dispatch:
   schedule:
-    - cron: "*/1 * * * *"  # تشغيل كل دقيقة
-  workflow_dispatch:       # تشغيل يدوي للاختبار
+    # 08:41 UTC = 11:41 الرياض. البوت نفسه ينتظر ساعة_البداية في settings.txt
+    - cron: "41 8 * * *"
+
+permissions:
+  contents: read
+  actions: write
 
 concurrency:
-  group: webook-monitor
-  cancel-in-progress: true # إلغاء التشغيل السابق إذا تأخر الجديد
+  group: seat-watch
+  cancel-in-progress: false
 
 jobs:
-  monitor:
+  watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 5 # مهلة قصيرة لتجنب استهلاك الدقائق
+    timeout-minutes: 350
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: "3.12"
 
-      - name: Install Dependencies
+      - name: تثبيت Playwright
         run: |
-          pip install playwright pillow
-          playwright install --with-deps chromium
+          pip install playwright==1.49.1
+          python -m playwright install --with-deps chromium
 
-      - name: Run Monitor Script
+      - name: استرجاع آخر حالة
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: seat-watch-state-${{ github.run_id }}
+          restore-keys: seat-watch-state-
+
+      - name: انتظار ساعة البداية
+        run: |
+          START=$(grep -E '^ساعة_البداية' settings.txt | cut -d= -f2 | tr -d ' ')
+          NOW=$(TZ=Asia/Riyadh date +%H | sed 's/^0//')
+          if [ "${NOW:-0}" -lt "$START" ]; then
+            MIN=$(( 60 - $(TZ=Asia/Riyadh date +%M | sed 's/^0//') ))
+            echo "ننتظر ${MIN} دقيقة"; sleep $(( MIN * 60 ))
+          fi
+
+      - name: تشغيل البوت
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           WEBOOK_STATE: ${{ secrets.WEBOOK_STATE }}
-          CAPTCHA_API_KEY: ${{ secrets.CAPTCHA_API_KEY }}
-          # إعدادات البروكسي إن وجدت (اختياري)
-          PROXY_SERVER: ${{ secrets.PROXY_SERVER }}
-          PROXY_USERNAME: ${{ secrets.PROXY_USERNAME }}
-          PROXY_PASSWORD: ${{ secrets.PROXY_PASSWORD }}
-          EVENT_URL: "https://webook.com/ar/SA/RUH/sports-event/events/rsl-26-27-nassr-vs-al-hilal-m7g1a8l6z5/book"
-        run: python watch_local.py --ci
+          HEADLESS: "0"   # متصفح ظاهر داخل شاشة وهمية (أقل عرضة للحظر)
+        run: |
+          # مدة عشوائية بين 4 و 5 ساعات
+          export RUN_MINUTES=$(( 240 + RANDOM % 60 ))
+          echo "مدة التشغيل: $RUN_MINUTES دقيقة"
+          xvfb-run -a python bot.py || true
+
+      - name: حفظ الحالة
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: seat-watch-state-${{ github.run_id }}
+
+      - name: تشغيل الدورة التالية (إذا باقي وقت)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          END=$(grep -E '^ساعة_النهاية' settings.txt | cut -d= -f2 | tr -d ' ')
+          NOW=$(TZ=Asia/Riyadh date +%H | sed 's/^0//')
+          if [ "${NOW:-0}" -lt "$END" ]; then
+            echo "نشغّل دورة جديدة"
+            gh workflow run watch.yml --ref "${{ github.ref_name }}"
+          else
+            echo "انتهى وقت اليوم"
+          fi
