@@ -39,6 +39,36 @@ VISIBLE_CHALLENGE_RE = re.compile(
     re.I,
 )
 
+# إخفاء بصمة الأتمتة الأساسية دون لمس كائنات Next.js
+STEALTH_INIT_JS = r"""() => {
+  try {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+  } catch (_) {}
+  try {
+    if (!window.chrome) window.chrome = { runtime: {} };
+  } catch (_) {}
+  // مراقبة آمنة لدالة turnstile.render لالتقاط sitekey و callback عند استدعائها
+  window.__cfTsInfo = window.__cfTsInfo || {};
+  const hookTimer = setInterval(() => {
+    if (window.turnstile && typeof window.turnstile.render === 'function' && !window.turnstile.__hooked) {
+      window.turnstile.__hooked = true;
+      const orig = window.turnstile.render.bind(window.turnstile);
+      window.turnstile.render = function(container, params) {
+        if (params && typeof params === 'object') {
+          if (params.sitekey) window.__cfTsInfo.sitekey = params.sitekey;
+          if (typeof params.callback === 'function') window.__cfTsInfo.callback = params.callback;
+          if (typeof params.callback === 'string' && typeof window[params.callback] === 'function') {
+            window.__cfTsInfo.callback = window[params.callback];
+          }
+        }
+        return orig(container, params);
+      };
+      clearInterval(hookTimer);
+    }
+  }, 150);
+  setTimeout(() => clearInterval(hookTimer), 30000);
+}"""
+
 # إغلاق شريط الكوكيز فقط (بدون كلمة close/إغلاق حتى لا يضغط زر X الخاص بنافذة الحجز)
 COOKIE_DISMISS_JS = r"""() => {
   const words = [
@@ -58,6 +88,9 @@ COOKIE_DISMISS_JS = r"""() => {
 }"""
 
 TURNSTILE_SITEKEY_JS = r"""() => {
+  if (window.__cfTsInfo && window.__cfTsInfo.sitekey) {
+    return window.__cfTsInfo.sitekey;
+  }
   const selectors = [
     '[data-sitekey]',
     '.cf-turnstile',
@@ -71,22 +104,12 @@ TURNSTILE_SITEKEY_JS = r"""() => {
       const k = el.getAttribute('data-sitekey');
       if (k && k.trim()) return k.trim();
       const src = el.getAttribute('src') || el.getAttribute('data-src') || '';
-      if (src) {
-        try {
-          const u = new URL(src, location.href);
-          const qk = u.searchParams.get('sitekey') || u.searchParams.get('k');
-          if (qk && qk.trim()) return qk.trim();
-          const m = src.match(/\/turnstile\/v0\/(?:api\.js|b|h|g)\/[^/]+\/([^/?#]+)/i)
-            || src.match(/\/(0x[0-9A-Za-z_-]{10,})(?:\/|$|\?)/)
-            || src.match(/[?&](?:sitekey|k)=([^&]+)/i);
-          if (m && m[1]) return decodeURIComponent(m[1]).trim();
-        } catch (_) {}
-      }
+      const m = src.match(/\/(0x[0-9A-Za-z_-]{12,})(?:\/|$|\?)/);
+      if (m && m[1]) return m[1];
     }
   }
   const html = document.documentElement ? document.documentElement.innerHTML : '';
-  const mKey = html.match(/["']?data-sitekey["']?\s*[:=]\s*["']([0-9A-Za-z_-]{10,})["']/i)
-    || html.match(/["']?sitekey["']?\s*[:=]\s*["'](0x[0-9A-Za-z_-]{8,})["']/i);
+  const mKey = html.match(/["']?(?:data-)?sitekey["']?\s*[:=]\s*["'](0x[0-9A-Za-z_-]{12,})["']/i);
   if (mKey && mKey[1]) return mKey[1].trim();
   return null;
 }"""
@@ -99,6 +122,12 @@ TURNSTILE_INJECT_JS = r"""(token) => {
     inp.dispatchEvent(new Event('change', {bubbles: true}));
     applied = true;
   }
+  if (window.__cfTsInfo && typeof window.__cfTsInfo.callback === 'function') {
+    try {
+      window.__cfTsInfo.callback(token);
+      applied = true;
+    } catch (_) {}
+  }
   const host = document.querySelector('.cf-turnstile[data-callback], [data-sitekey][data-callback]');
   const cbName = host && host.getAttribute('data-callback');
   if (cbName && typeof window[cbName] === 'function') {
@@ -109,29 +138,33 @@ TURNSTILE_INJECT_JS = r"""(token) => {
 }"""
 
 FIND_TURNSTILE_BOX_JS = r"""() => {
-  const candidates = [
-    ...document.querySelectorAll('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[title*="Cloudflare"], iframe[title*="widget"], [data-sitekey], .cf-turnstile, [id*="cf-chl-widget"]')
-  ];
-  for (const el of candidates) {
+  // 1) البحث المباشر عن حاوية Turnstile
+  for (const el of document.querySelectorAll('[data-sitekey], .cf-turnstile, [id*="cf-chl-widget"], iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"]')) {
     const r = el.getBoundingClientRect();
     if (r.width >= 30 && r.height >= 20 && r.top >= 0 && r.left >= 0) {
-      return {x: r.left, y: r.top, width: r.width, height: r.height};
+      return {x: r.left, y: r.top, width: r.width, height: r.height, source: 'DIRECT'};
     }
   }
+  // 2) تحديد موضع صندوق التحقق هندسياً أسفل عنوان "Quick security check before you pick your seats"
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   let node;
   while ((node = walker.nextNode())) {
     const txt = (node.nodeValue || '').trim().toLowerCase();
     if (txt.includes('quick security check') || txt.includes('فحص أمني سريع')) {
-      const parent = node.parentElement && node.parentElement.parentElement;
-      if (parent) {
-        for (const sub of parent.querySelectorAll('iframe, div')) {
+      const headingEl = node.parentElement;
+      if (!headingEl) continue;
+      const hr = headingEl.getBoundingClientRect();
+      if (hr.width <= 0 || hr.height <= 0) continue;
+      let cur = headingEl;
+      for (let lvl = 0; lvl < 4 && cur; lvl++, cur = cur.parentElement) {
+        for (const sub of cur.querySelectorAll('div, iframe')) {
           const r = sub.getBoundingClientRect();
-          if (r.width >= 240 && r.width <= 420 && r.height >= 50 && r.height <= 90) {
-            return {x: r.left, y: r.top, width: r.width, height: r.height};
+          if (r.top >= hr.bottom - 2 && r.top <= hr.bottom + 40 && r.width >= 200 && r.width <= 450 && r.height >= 45 && r.height <= 95) {
+            return {x: r.left, y: r.top, width: r.width, height: r.height, source: 'SIBLING_BOX'};
           }
         }
       }
+      return {x: hr.left, y: hr.bottom + 14, width: 300, height: 65, source: 'HEADING_OFFSET'};
     }
   }
   return null;
@@ -191,25 +224,17 @@ def page_frames(page):
 
 
 def has_visible_turnstile(page):
-    """يتحقق من ظهور صندوق التحقق فعلياً على الشاشة (وليس مجرد وجود سكربت في الصفحة)."""
+    """يتحقق من ظهور صندوق التحقق فعلياً على الشاشة."""
     try:
         body = (page.locator("body").inner_text(timeout=2500) or "")[:2000]
         if VISIBLE_CHALLENGE_RE.search(body):
             return True
     except Exception:
         pass
-    for sel in (
-        'iframe[src*="challenges.cloudflare.com"]',
-        'iframe[src*="turnstile"]',
-        '[data-sitekey]',
-        '.cf-turnstile',
-    ):
-        try:
-            loc = page.locator(sel).first
-            if loc.is_visible(timeout=300):
-                return True
-        except Exception:
-            continue
+    for fr in page_frames(page):
+        u = (fr.url or "").lower()
+        if "challenges.cloudflare.com" in u or "turnstile" in u:
+            return True
     return False
 
 
@@ -225,12 +250,12 @@ def is_404_page(page):
 def human_click_at(page, x, y):
     """يحرك الفأرة بشكل طبيعي ثم يضغط على الإحداثيات المطلوبة."""
     try:
-        page.mouse.move(x - random.uniform(25, 55), y + random.uniform(-12, 12), steps=random.randint(6, 12))
-        page.wait_for_timeout(random.randint(80, 160))
-        page.mouse.move(x, y, steps=random.randint(4, 8))
-        page.wait_for_timeout(random.randint(60, 120))
+        page.mouse.move(x - random.uniform(30, 70), y + random.uniform(-18, 18), steps=random.randint(8, 15))
+        page.wait_for_timeout(random.randint(90, 180))
+        page.mouse.move(x, y, steps=random.randint(5, 10))
+        page.wait_for_timeout(random.randint(70, 140))
         page.mouse.down()
-        page.wait_for_timeout(random.randint(45, 95))
+        page.wait_for_timeout(random.randint(50, 110))
         page.mouse.up()
         return True
     except Exception:
@@ -238,81 +263,89 @@ def human_click_at(page, x, y):
 
 
 def click_turnstile_checkbox(page):
-    """يضغط فعلياً على مربع التحقق 'Verify you are human' في Turnstile."""
-    for sel in (
-        'iframe[src*="challenges.cloudflare.com"]',
-        'iframe[src*="turnstile"]',
-        'iframe[title*="Cloudflare"]',
-        'iframe[title*="widget"]',
-        '[id*="cf-chl-widget"]',
-        '[data-sitekey]',
-        '.cf-turnstile',
-    ):
-        try:
-            loc = page.locator(sel)
-            cnt = loc.count()
-            for i in range(min(cnt, 4)):
-                el = loc.nth(i)
-                if el.is_visible(timeout=400):
-                    box = el.bounding_box(timeout=600)
-                    if box and box["width"] >= 30 and box["height"] >= 20:
-                        cx = box["x"] + min(28.0, box["width"] * 0.12)
-                        cy = box["y"] + box["height"] * 0.5
-                        if human_click_at(page, cx, cy):
-                            print(f"تم النقر على مربع التحقق عند ({int(cx)}, {int(cy)})")
-                            return True
-        except Exception:
-            continue
-
+    """يضغط على مربع التحقق 'Verify you are human' متجاوزاً قيود Closed Shadow DOM."""
+    # الطريقة 1: تحديد موقع الصندوق هندسياً تحت عبارة Quick security check والضغط بإحداثيات الشاشة الحقيقية
     try:
         box = page.evaluate(FIND_TURNSTILE_BOX_JS)
         if box and box.get("width", 0) >= 30 and box.get("height", 0) >= 20:
-            cx = box["x"] + min(28.0, box["width"] * 0.12)
-            cy = box["y"] + box["height"] * 0.5
+            cx = box["x"] + 28.0
+            cy = box["y"] + (box["height"] * 0.5)
             if human_click_at(page, cx, cy):
-                print(f"تم النقر على مربع التحقق (JS) عند ({int(cx)}, {int(cy)})")
+                print(f"[TS] تم النقر على مربع التحقق ({box.get('source')}) عند ({int(cx)}, {int(cy)})")
                 return True
-    except Exception:
-        pass
+    except Exception as e:
+        print("[TS] خطأ في تحديد إحداثيات الصندوق:", e)
+
+    # الطريقة 2: الدخول مباشرة إلى إطار challenges.cloudflare.com في page.frames والنقر داخله
+    for fr in page_frames(page):
+        u = (fr.url or "").lower()
+        if "challenges.cloudflare.com" in u or "turnstile" in u:
+            try:
+                cb = fr.locator('input[type="checkbox"], .cb-i, label, body').first
+                cb.click(position={"x": 28, "y": 32}, timeout=2000, force=True)
+                print("[TS] تم النقر داخل إطار Cloudflare Turnstile مباشرة")
+                return True
+            except Exception:
+                continue
     return False
 
 
+def extract_turnstile_sitekey(page):
+    """يستخرج sitekey سواء من رابط إطار Cloudflare في page.frames أو من الـ hook أو HTML."""
+    for fr in page_frames(page):
+        u = fr.url or ""
+        if "challenges.cloudflare.com" in u or "turnstile" in u:
+            m = re.search(r"/(0x[0-9A-Za-z_-]{12,})(?:/|$|\?)", u)
+            if m:
+                return m.group(1)
+
+    for fr in page_frames(page):
+        try:
+            k = fr.evaluate(TURNSTILE_SITEKEY_JS)
+            if k:
+                return k
+        except Exception:
+            continue
+    return None
+
+
 def solve_turnstile_if_present(page, fallback_url, try_2captcha=True):
-    """يضغط على مربع التحقق في Turnstile، ويستخدم 2Captcha كخيار إضافي عند توفره."""
+    """يضغط على مربع التحقق في Turnstile، ويستخدم 2Captcha إذا لم يُفتح بالضغط المباشر."""
     if not has_visible_turnstile(page):
         return False
 
     clicked = click_turnstile_checkbox(page)
     if clicked:
-        page.wait_for_timeout(3500)
+        page.wait_for_timeout(4500)
         if not has_visible_turnstile(page):
+            print("[TS] تم تجاوز التحقق بنجاح عبر النقر المباشر!")
             return True
 
-    if not try_2captcha or not TWOCAPTCHA_API_KEY:
+    if not try_2captcha:
+        return clicked
+
+    if not TWOCAPTCHA_API_KEY:
+        print("[TS] تنبيه: النقر وحده لم يكفِ و TWOCAPTCHA_API_KEY غير مضبوط في Secrets")
         return clicked
 
     try:
         from twocaptcha import TwoCaptcha
     except ImportError:
+        print("[TS] تنبيه: مكتبة 2captcha-python غير مثبتة")
         return clicked
 
     sitekey = None
     for _ in range(4):
-        for fr in page_frames(page):
-            try:
-                k = fr.evaluate(TURNSTILE_SITEKEY_JS)
-                if k:
-                    sitekey = k
-                    break
-            except Exception:
-                continue
+        sitekey = extract_turnstile_sitekey(page)
         if sitekey:
             break
         page.wait_for_timeout(800)
 
     if not sitekey:
+        print("[TS] تعذر استخراج sitekey لـ 2Captcha")
         return clicked
 
+    print(f"[TS] إرسال التحدي إلى 2Captcha (sitekey={sitekey[:12]}...)...")
     try:
         kwargs = {"sitekey": sitekey, "url": page.url or fallback_url}
         px = proxy_for_2captcha()
@@ -321,18 +354,20 @@ def solve_turnstile_if_present(page, fallback_url, try_2captcha=True):
         res = TwoCaptcha(TWOCAPTCHA_API_KEY).turnstile(**kwargs)
         token = (res or {}).get("code")
     except Exception as e:
-        print("فشل حل Turnstile عبر 2Captcha:", e)
+        print("[TS] فشل 2Captcha:", e)
         return clicked
 
     if not token:
+        print("[TS] 2Captcha لم يُرجع توكن")
         return clicked
 
+    print("[TS] تم استلام توكن 2Captcha، جاري الحقن...")
     for fr in page_frames(page):
         try:
             fr.evaluate(TURNSTILE_INJECT_JS, token)
         except Exception:
             continue
-    page.wait_for_timeout(2500)
+    page.wait_for_timeout(3000)
     return True
 
 
@@ -556,7 +591,11 @@ JS_FETCH = r"""async (u) => {
 class Watcher:
     def __init__(self, pw, settings, headless):
         self.s = settings
-        launch = dict(headless=headless, args=["--disable-blink-features=AutomationControlled"])
+        launch = dict(
+            headless=headless,
+            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+            ignore_default_args=["--enable-automation"],
+        )
         if PROXY_CFG:
             launch["proxy"] = PROXY_CFG
         try:
@@ -565,8 +604,18 @@ class Watcher:
             self.browser = pw.chromium.launch(**launch)
 
         storage = load_webook_state(os.environ.get("WEBOOK_STATE", ""))
-        self.ctx = self.browser.new_context(storage_state=storage, viewport={"width": 1400, "height": 1000},
-                                            locale="ar-SA", timezone_id="Asia/Riyadh")
+        clean_ua = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+        self.ctx = self.browser.new_context(
+            storage_state=storage,
+            viewport={"width": 1400, "height": 1000},
+            locale="ar-SA",
+            timezone_id="Asia/Riyadh",
+            user_agent=clean_ua,
+        )
+        self.ctx.add_init_script(STEALTH_INIT_JS)
         self.page = self.ctx.new_page()
         self.items_url = None
         self.first_body = None
@@ -615,6 +664,7 @@ class Watcher:
         self.close_cookies()
         dismiss_cookies_fast(self.page)
 
+        attempts = 0
         last_ts_attempt = 0.0
         used_2captcha = False
         end = time.time() + timeout
@@ -622,10 +672,13 @@ class Watcher:
             if self.items_url:
                 self.loaded_at = time.time()
                 return True
-            if has_visible_turnstile(self.page) and (time.time() - last_ts_attempt >= 5.0):
+            if has_visible_turnstile(self.page) and (time.time() - last_ts_attempt >= 6.0):
+                attempts += 1
                 last_ts_attempt = time.time()
-                solve_turnstile_if_present(self.page, self.s["url"], try_2captcha=(not used_2captcha))
-                used_2captcha = True
+                allow_2cap = (attempts >= 2) and (not used_2captcha)
+                solve_turnstile_if_present(self.page, self.s["url"], try_2captcha=allow_2cap)
+                if allow_2cap:
+                    used_2captcha = True
                 if self.items_url:
                     self.loaded_at = time.time()
                     return True
