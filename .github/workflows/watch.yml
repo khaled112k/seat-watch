@@ -3,51 +3,40 @@ name: seat-watch
 on:
   workflow_dispatch:
   schedule:
-    # 08:41 UTC = 11:41 الرياض. البوت نفسه ينتظر ساعة_البداية في settings.txt
-    - cron: "41 8 * * *"
+    # يعمل تلقائياً كل 6 ساعات (يمكنك تعديله أو حذفه إذا كنت تشغله يدوياً فقط)
+    - cron: "0 */6 * * *"
 
 permissions:
-  contents: read
-  actions: write
-
-concurrency:
-  group: seat-watch
-  cancel-in-progress: false
+  contents: write
 
 jobs:
   watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 360
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.11"
 
-      - name: تثبيت Playwright
+      - name: Install system & Python dependencies
         run: |
-          pip install playwright==1.49.1 2captcha-python
-          python -m playwright install --with-deps chromium
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          patchright install chromium
+          patchright install-deps chromium
 
-      - name: استرجاع آخر حالة
-        uses: actions/cache/restore@v4
-        with:
-          path: state.json
-          key: seat-watch-state-${{ github.run_id }}
-          restore-keys: seat-watch-state-
-
-      - name: انتظار ساعة البداية
-        run: |
-          START=$(grep -E '^ساعة_البداية' settings.txt | cut -d= -f2 | tr -d ' ')
-          NOW=$(TZ=Asia/Riyadh date +%H | sed 's/^0//')
-          if [ "${NOW:-0}" -lt "$START" ]; then
-            MIN=$(( 60 - $(TZ=Asia/Riyadh date +%M | sed 's/^0//') ))
-            echo "ننتظر ${MIN} دقيقة"; sleep $(( MIN * 60 ))
-          fi
-
-      - name: تشغيل البوت
+      - name: Run seat-watch
         env:
+          HEADLESS: "0"
+          RUN_MINUTES: "340"
+          PYTHONUNBUFFERED: "1"
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           WEBOOK_STATE: ${{ secrets.WEBOOK_STATE }}
@@ -55,34 +44,16 @@ jobs:
           PROXY_SERVER: ${{ secrets.PROXY_SERVER }}
           PROXY_USERNAME: ${{ secrets.PROXY_USERNAME }}
           PROXY_PASSWORD: ${{ secrets.PROXY_PASSWORD }}
-          HEADLESS: "0"   # متصفح ظاهر داخل شاشة وهمية (أقل عرضة للحظر)
         run: |
-          # مدة عشوائية بين 4 و 5 ساعات
-          export RUN_MINUTES=$(( 240 + RANDOM % 60 ))
-          echo "مدة التشغيل: $RUN_MINUTES دقيقة"
-          T0=$(date +%s)
-          xvfb-run -a python bot.py || true
-          echo "RAN_SECONDS=$(( $(date +%s) - T0 ))" >> "$GITHUB_ENV"
+          xvfb-run --auto-servernum --server-args="-screen 0 1400x1000x24" python bot.py
 
-      - name: حفظ الحالة
+      - name: Save state.json
         if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: state.json
-          key: seat-watch-state-${{ github.run_id }}
-
-      - name: تشغيل الدورة التالية (إذا باقي وقت)
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          END=$(grep -E '^ساعة_النهاية' settings.txt | cut -d= -f2 | tr -d ' ')
-          NOW=$(TZ=Asia/Riyadh date +%H | sed 's/^0//')
-          if [ "${RAN_SECONDS:-0}" -lt 1200 ]; then
-            echo "البوت وقف بسرعة (${RAN_SECONDS:-0} ثانية) — ما نعيد التشغيل عشان ما يدخل في حلقة"
-          elif [ "${NOW:-0}" -lt "$END" ]; then
-            echo "نشغّل دورة جديدة"
-            gh workflow run watch.yml --ref "${{ github.ref_name }}"
-          else
-            echo "انتهى وقت اليوم"
+          if [ -f state.json ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add state.json
+            git diff --staged --quiet || git commit -m "chore: update state.json"
+            git push
           fi
