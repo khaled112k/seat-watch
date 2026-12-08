@@ -86,4 +86,3 @@ jobs:
           else
             echo "انتهى وقت اليوم"
           fi
-```[cite: 10]
