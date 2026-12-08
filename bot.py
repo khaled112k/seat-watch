@@ -12,7 +12,7 @@ seat-watch — مراقبة مقاعد ويبوك عن طريق بيانات sea
 الإعدادات كلها في settings.txt
 الأسرار (GitHub Secrets أو متغيرات بيئة):
   TG_TOKEN, TG_CHAT_ID, WEBOOK_STATE (اختياري),
-  TWOCAPTCHA_API_KEY (اختياري), PROXY_SERVER, PROXY_USERNAME, PROXY_PASSWORD (اختياري)
+  TWOCAPTCHA_API_KEY (مهم لتجاوز 600010), PROXY_SERVER, PROXY_USERNAME, PROXY_PASSWORD (اختياري)
 """
 
 import base64
@@ -35,42 +35,45 @@ STATE_FILE = os.path.join(HERE, "state.json")
 
 TWOCAPTCHA_API_KEY = os.environ.get("TWOCAPTCHA_API_KEY", "").strip()
 VISIBLE_CHALLENGE_RE = re.compile(
-    r"فحص أمني سريع|quick security check|verify you are human|تحقق أنك إنسان|600010",
+    r"فحص أمني سريع|quick security check|verify you are human|تحقق أنك إنسان|verification failed|600010",
     re.I,
 )
 
-# إخفاء بصمة الأتمتة والتقاط حاوية Turnstile و sitekey و callback لحظة استدعاء turnstile.render
-STEALTH_INIT_JS = r"""() => {
-  try {
-    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-  } catch (_) {}
-  try {
-    if (!window.chrome) window.chrome = { runtime: {} };
-  } catch (_) {}
+# اعتراض نظيف لكائن window.turnstile لحظة تعريفه دون تعديل خصائص المتصفح التي تسبب 600010
+TURNSTILE_HOOK_JS = r"""() => {
   window.__cfTsInfo = window.__cfTsInfo || {};
-  const hookTimer = setInterval(() => {
-    if (window.turnstile && typeof window.turnstile.render === 'function' && !window.turnstile.__hooked) {
-      window.turnstile.__hooked = true;
-      const orig = window.turnstile.render.bind(window.turnstile);
-      window.turnstile.render = function(container, params) {
-        try {
-          window.__cfTsInfo.container = (typeof container === 'string')
-            ? document.querySelector(container)
-            : container;
-        } catch (_) {}
-        if (params && typeof params === 'object') {
-          if (params.sitekey) window.__cfTsInfo.sitekey = params.sitekey;
-          if (typeof params.callback === 'function') window.__cfTsInfo.callback = params.callback;
-          if (typeof params.callback === 'string' && typeof window[params.callback] === 'function') {
-            window.__cfTsInfo.callback = window[params.callback];
-          }
+  function wrapTurnstile(ts) {
+    if (!ts || typeof ts.render !== 'function' || ts.__hooked) return ts;
+    ts.__hooked = true;
+    const origRender = ts.render.bind(ts);
+    ts.render = function(container, params) {
+      try {
+        window.__cfTsInfo.container = (typeof container === 'string')
+          ? document.querySelector(container)
+          : container;
+      } catch (_) {}
+      if (params && typeof params === 'object') {
+        if (params.sitekey) window.__cfTsInfo.sitekey = params.sitekey;
+        if (typeof params.callback === 'function') window.__cfTsInfo.callback = params.callback;
+        if (typeof params.callback === 'string' && typeof window[params.callback] === 'function') {
+          window.__cfTsInfo.callback = window[params.callback];
         }
-        return orig(container, params);
-      };
-      clearInterval(hookTimer);
-    }
-  }, 50);
-  setTimeout(() => clearInterval(hookTimer), 30000);
+      }
+      const wid = origRender(container, params);
+      window.__cfTsInfo.widgetId = wid;
+      return wid;
+    };
+    return ts;
+  }
+  let _ts = window.turnstile ? wrapTurnstile(window.turnstile) : undefined;
+  try {
+    Object.defineProperty(window, 'turnstile', {
+      configurable: true,
+      enumerable: true,
+      get() { return _ts; },
+      set(val) { _ts = wrapTurnstile(val); }
+    });
+  } catch (_) {}
 }"""
 
 # إغلاق شريط الكوكيز فقط (بدون كلمة close/إغلاق حتى لا يضغط زر X الخاص بنافذة الحجز)
@@ -132,6 +135,25 @@ TURNSTILE_INJECT_JS = r"""(token) => {
       applied = true;
     } catch (_) {}
   }
+  const container = window.__cfTsInfo && window.__cfTsInfo.container;
+  if (container) {
+    for (const k of Object.keys(container)) {
+      if (k.startsWith('__reactProps$') || k.startsWith('__reactFiber$')) {
+        let obj = container[k];
+        for (let depth = 0; obj && depth < 12; depth++) {
+          const props = obj.memoizedProps || obj;
+          if (props && typeof props === 'object') {
+            for (const fnName of ['onSuccess', 'onVerify', 'callback']) {
+              if (typeof props[fnName] === 'function') {
+                try { props[fnName](token); applied = true; } catch (_) {}
+              }
+            }
+          }
+          obj = obj.return;
+        }
+      }
+    }
+  }
   const host = document.querySelector('.cf-turnstile[data-callback], [data-sitekey][data-callback]');
   const cbName = host && host.getAttribute('data-callback');
   if (cbName && typeof window[cbName] === 'function') {
@@ -142,7 +164,6 @@ TURNSTILE_INJECT_JS = r"""(token) => {
 }"""
 
 FIND_TURNSTILE_BOX_JS = r"""() => {
-  // 1) الحاوية المباشرة التي استُدعيت فيها turnstile.render(container, ...)
   const c = window.__cfTsInfo && window.__cfTsInfo.container;
   if (c && typeof c.getBoundingClientRect === 'function') {
     const r = c.getBoundingClientRect();
@@ -150,14 +171,12 @@ FIND_TURNSTILE_BOX_JS = r"""() => {
       return {x: r.left, y: r.top, width: r.width, height: r.height, source: 'HOOK_CONTAINER'};
     }
   }
-  // 2) البحث المباشر عن عنصر Turnstile في DOM
   for (const el of document.querySelectorAll('[data-sitekey], .cf-turnstile, [id*="cf-chl-widget"], iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"]')) {
     const r = el.getBoundingClientRect();
     if (r.width >= 30 && r.height >= 20 && r.top >= 0 && r.left >= 0) {
       return {x: r.left, y: r.top, width: r.width, height: r.height, source: 'DIRECT'};
     }
   }
-  // 3) تحديد موقع الصندوق هندسياً أسفل عبارة Quick security check
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   let node;
   while ((node = walker.nextNode())) {
@@ -236,10 +255,10 @@ def page_frames(page):
 
 
 def get_turnstile_status(page):
-    """يرجع ('600010' إذا رفض Cloudflare المتصفح، 'VISIBLE' إذا الصندوق ظاهر، أو None)."""
+    """يرجع ('600010' عند فشل التحقق، 'VISIBLE' عند ظهور الصندوق، أو None)."""
     try:
         body = (page.locator("body").inner_text(timeout=2000) or "")[:2000]
-        if "600010" in body:
+        if "600010" in body or "verification failed" in body.lower():
             return "600010"
         if VISIBLE_CHALLENGE_RE.search(body):
             return "VISIBLE"
@@ -277,10 +296,9 @@ def human_click_at(page, x, y):
 
 
 def click_turnstile_checkbox(page, attempt=1):
-    """يضغط على مربع التحقق 'Verify you are human' باستخدام إطار Cloudflare أو إحداثيات الحاوية."""
+    """يضغط على مربع التحقق 'Verify you are human'."""
     x_offset = 26.0 + ((attempt - 1) % 3) * 5.0
 
-    # الطريقة 1: الحصول على إحداثيات frame_element لإطار challenges.cloudflare.com مباشرة
     for fr in page_frames(page):
         u = (fr.url or "").lower()
         if "challenges.cloudflare.com" in u or "turnstile" in u:
@@ -296,7 +314,6 @@ def click_turnstile_checkbox(page, attempt=1):
             except Exception:
                 pass
 
-    # الطريقة 2: إحداثيات حاوية turnstile.render أو موقعها أسفل العنوان
     try:
         box = page.evaluate(FIND_TURNSTILE_BOX_JS)
         if box and box.get("width", 0) >= 30 and box.get("height", 0) >= 20:
@@ -308,7 +325,6 @@ def click_turnstile_checkbox(page, attempt=1):
     except Exception as e:
         print("[TS] خطأ في تحديد إحداثيات الصندوق:", e)
 
-    # الطريقة 3: النقر المباشر داخل إطار Cloudflare عبر Playwright locator
     for fr in page_frames(page):
         u = (fr.url or "").lower()
         if "challenges.cloudflare.com" in u or "turnstile" in u:
@@ -344,8 +360,9 @@ def extract_turnstile_sitekey(page, captured_sitekey=None):
 
 
 def solve_with_2captcha(page, fallback_url, captured_sitekey=None):
-    """يحل تحدي Turnstile عبر 2Captcha ويحقن التوكن عند ظهور خطأ 600010 أو تعذر التجاوز."""
+    """يحل تحدي Turnstile عبر 2Captcha ويحقن التوكن عند ظهور خطأ 600010."""
     if not TWOCAPTCHA_API_KEY:
+        print("[TS] تنبيه: ظهر خطأ 600010 ومفتاح TWOCAPTCHA_API_KEY غير مضبوط في GitHub Secrets")
         return False
 
     try:
@@ -607,11 +624,9 @@ JS_FETCH = r"""async (u) => {
 class Watcher:
     def __init__(self, pw, settings, headless, is_patchright=False):
         self.s = settings
-        launch = dict(
-            headless=headless,
-            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
-        )
+        launch = dict(headless=headless, args=["--no-sandbox"])
         if not is_patchright:
+            launch["args"].append("--disable-blink-features=AutomationControlled")
             launch["ignore_default_args"] = ["--enable-automation"]
         if PROXY_CFG:
             launch["proxy"] = PROXY_CFG
@@ -624,8 +639,6 @@ class Watcher:
         ctx_kwargs = dict(
             storage_state=storage,
             viewport={"width": 1400, "height": 1000},
-            locale="ar-SA",
-            timezone_id="Asia/Riyadh",
         )
         if not is_patchright:
             ctx_kwargs["user_agent"] = (
@@ -633,11 +646,12 @@ class Watcher:
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
             )
         self.ctx = self.browser.new_context(**ctx_kwargs)
-        self.ctx.add_init_script(STEALTH_INIT_JS)
+        self.ctx.add_init_script(TURNSTILE_HOOK_JS)
         self.page = self.ctx.new_page()
         self.items_url = None
         self.first_body = None
         self.captured_sitekey = None
+        self.last_600010 = False
         self.loaded_at = 0
         self.page.on("response", self._on_response)
         self.page.on("request", self._on_request)
@@ -687,13 +701,13 @@ class Watcher:
                     continue
 
     def open(self, timeout=120):
-        """يفتح صفحة الحجز، ينتظر اكتمال رسم Turnstile ثم يضغط على مربع التحقق ويكرر المحاولة عند الحاجة."""
+        """يفتح صفحة الحجز، يضغط على مربع التحقق، ويستخدم 2Captcha تلقائياً عند ظهور 600010."""
         self.items_url, self.first_body = None, None
+        self.last_600010 = False
         self._navigate_and_recover_404()
         self.close_cookies()
         dismiss_cookies_fast(self.page)
 
-        # ننتظر 3.5 ثوانٍ ليظهر مربع "Verify you are human" بعد انتهاء الدوران الأولي لـ Turnstile
         self.page.wait_for_timeout(3500)
 
         click_attempts = 0
@@ -707,12 +721,13 @@ class Watcher:
                 return True
 
             status = get_turnstile_status(self.page)
-            if status == "600010" and TWOCAPTCHA_API_KEY and not used_2captcha:
-                print("[TS] تم رصد رمز الخطأ 600010، جاري التحويل إلى 2Captcha...")
-                used_2captcha = True
-                solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey)
-            elif status in ("VISIBLE", "600010") and (time.time() - last_action >= 5.0):
-                if click_attempts >= 3 and TWOCAPTCHA_API_KEY and not used_2captcha:
+            if status == "600010":
+                self.last_600010 = True
+                if not used_2captcha:
+                    used_2captcha = True
+                    solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey)
+            elif status == "VISIBLE" and (time.time() - last_action >= 5.0):
+                if click_attempts >= 2 and TWOCAPTCHA_API_KEY and not used_2captcha:
                     used_2captcha = True
                     solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey)
                 else:
@@ -800,6 +815,7 @@ def main():
     print(f"مراقبة: {'الكل' if s['watch_all'] else ','.join(sorted(s['sections']))}")
     if PROXY_CFG:
         print(f"البروكسي: {PROXY_CFG['server']}")
+    print(f"2Captcha: {'مفعّل' if TWOCAPTCHA_API_KEY else 'غير مضبوط'}")
 
     with sync_playwright() as pw:
         w = None
@@ -813,7 +829,8 @@ def main():
                     if not w.open():
                         fails += 1
                         shot = w.screenshot()
-                        msg = f"⚠️ seat-watch: ما تحمّلت خريطة المقاعد (محاولة {fails}). يمكن فحص أمان Cloudflare أو انتهت كوكيز ويبوك."
+                        extra = " (Cloudflare أعطى 600010 — أضف بروكسي سكني PROXY_SERVER أو TWOCAPTCHA_API_KEY)" if w.last_600010 else ""
+                        msg = f"⚠️ seat-watch: ما تحمّلت خريطة المقاعد (محاولة {fails}){extra}."
                         if fails in (1, 3) or fails % 10 == 0:
                             tg_photo(shot, msg) if shot else tg_text(msg)
                         time.sleep(min(60 * fails, 600))
