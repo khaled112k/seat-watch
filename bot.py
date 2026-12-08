@@ -688,4 +688,175 @@ class Watcher:
 
     def open(self, timeout=120):
         """يفتح صفحة الحجز، ينتظر اكتمال رسم Turnstile ثم يضغط على مربع التحقق ويكرر المحاولة عند الحاجة."""
-        self.items_url, self.first_body = None,
+        self.items_url, self.first_body = None, None
+        self._navigate_and_recover_404()
+        self.close_cookies()
+        dismiss_cookies_fast(self.page)
+
+        # ننتظر 3.5 ثوانٍ ليظهر مربع "Verify you are human" بعد انتهاء الدوران الأولي لـ Turnstile
+        self.page.wait_for_timeout(3500)
+
+        click_attempts = 0
+        used_2captcha = False
+        last_action = 0.0
+        end = time.time() + timeout
+
+        while time.time() < end:
+            if self.items_url:
+                self.loaded_at = time.time()
+                return True
+
+            status = get_turnstile_status(self.page)
+            if status == "600010" and TWOCAPTCHA_API_KEY and not used_2captcha:
+                print("[TS] تم رصد رمز الخطأ 600010، جاري التحويل إلى 2Captcha...")
+                used_2captcha = True
+                solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey)
+            elif status in ("VISIBLE", "600010") and (time.time() - last_action >= 5.0):
+                if click_attempts >= 3 and TWOCAPTCHA_API_KEY and not used_2captcha:
+                    used_2captcha = True
+                    solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey)
+                else:
+                    click_attempts += 1
+                    last_action = time.time()
+                    click_turnstile_checkbox(self.page, attempt=click_attempts)
+
+            self.page.wait_for_timeout(1000)
+        return False
+
+    def close_cookies(self):
+        for label in ("Reject all non-essential", "رفض جميع غير الضرورية", "رفض غير الضرورية",
+                      "Reject all", "رفض الكل", "Accept all", "قبول الكل"):
+            try:
+                btn = self.page.get_by_role("button", name=label, exact=False).first
+                if btn.is_visible(timeout=300):
+                    btn.click(timeout=2000)
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def chart_frame(self):
+        for fr in self.page.frames:
+            if "seatcloud.com" in fr.url:
+                return fr
+        return None
+
+    def fetch_items(self):
+        if self.first_body is not None:
+            body, self.first_body = self.first_body, None
+            return 200, decode_items(body, event_key_from_url(self.items_url))
+        url = fresh_trace_url(self.items_url)
+        fr = self.chart_frame()
+        if fr is not None:
+            res = fr.evaluate(JS_FETCH, url)
+            status, body = res["status"], base64.b64decode(res["b64"])
+        else:
+            r = self.ctx.request.get(url, headers={"referer": "https://chart.seatcloud.com/"})
+            status, body = r.status, r.body()
+        if status != 200:
+            return status, None
+        return 200, decode_items(body, event_key_from_url(url))
+
+    def screenshot(self):
+        try:
+            return self.page.screenshot(type="png")
+        except Exception:
+            return None
+
+    def close(self):
+        try:
+            self.browser.close()
+        except Exception:
+            pass
+
+
+# ───────────────────────── الخطوة 6: الحلقة الرئيسية ─────────────────────────
+def in_window(s, now=None):
+    h = (now or datetime.now(RIYADH)).hour
+    return s["start_hour"] <= h < s["end_hour"]
+
+
+def main():
+    try:
+        from patchright.sync_api import sync_playwright
+        is_patchright = True
+        print("محرك المتصفح: Patchright (تخفي CDP نشط)")
+    except ImportError:
+        from playwright.sync_api import sync_playwright
+        is_patchright = False
+        print("محرك المتصفح: Playwright القياسي")
+
+    s = load_settings()
+    headless = os.environ.get("HEADLESS", "1") != "0"
+    run_minutes = float(os.environ.get("RUN_MINUTES", "0"))
+    stop_at = time.time() + run_minutes * 60 if run_minutes else float("inf")
+    refresh_every = lambda: random.uniform(8 * 60, 9.5 * 60)
+
+    if not in_window(s):
+        print("خارج وقت المراقبة، خروج.")
+        return
+
+    state = load_state()
+    print(f"مراقبة: {'الكل' if s['watch_all'] else ','.join(sorted(s['sections']))}")
+    if PROXY_CFG:
+        print(f"البروكسي: {PROXY_CFG['server']}")
+
+    with sync_playwright() as pw:
+        w = None
+        fails = 0
+        next_refresh = 0
+        summary_sent = False
+        try:
+            w = Watcher(pw, s, headless, is_patchright=is_patchright)
+            while time.time() < stop_at and in_window(s):
+                if w.items_url is None or time.time() >= next_refresh:
+                    if not w.open():
+                        fails += 1
+                        shot = w.screenshot()
+                        msg = f"⚠️ seat-watch: ما تحمّلت خريطة المقاعد (محاولة {fails}). يمكن فحص أمان Cloudflare أو انتهت كوكيز ويبوك."
+                        if fails in (1, 3) or fails % 10 == 0:
+                            tg_photo(shot, msg) if shot else tg_text(msg)
+                        time.sleep(min(60 * fails, 600))
+                        continue
+                    if fails >= 1:
+                        tg_text("✅ seat-watch: رجعت الخريطة تشتغل.")
+                    fails = 0
+                    next_refresh = time.time() + refresh_every()
+
+                try:
+                    status, items = w.fetch_items()
+                except Exception as e:
+                    print("خطأ في الجلب:", e)
+                    status, items = -1, None
+                if items is None:
+                    print("status", status, "→ تجديد الصفحة")
+                    next_refresh = 0
+                    continue
+
+                counts = count_by_section(items)
+                if not summary_sent and s["start_summary"]:
+                    for m in summary_texts(s, counts):
+                        tg_text(m)
+                    summary_sent = True
+                drops = find_new_drops(counts, state, s, time.time())
+                save_state(state)
+                stamp = datetime.now(RIYADH).strftime("%H:%M:%S")
+                print(f"{stamp} متاح {sum(counts.values())} في {sum(1 for v in counts.values() if v)} مربع"
+                      + (f" | تنبيه: {drops}" if drops else ""))
+                if drops:
+                    text = alert_text(s, drops)
+                    shot = w.screenshot() if s["photo"] else None
+                    tg_photo(shot, text) if shot else tg_text(text)
+
+                time.sleep(s["interval"] * random.uniform(0.85, 1.15))
+        except Exception as e:
+            tg_text(f"⚠️ seat-watch توقف بخطأ: {e}")
+            raise
+        finally:
+            save_state(state)
+            if w:
+                w.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
