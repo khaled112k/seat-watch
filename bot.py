@@ -10,9 +10,7 @@ seat-watch — مراقبة مقاعد ويبوك عن طريق بيانات sea
   6) يجدد الصفحة كل ~9 دقائق (لأن hold_token مؤقت 10 دقائق).
 
 الإعدادات كلها في settings.txt
-الأسرار (GitHub Secrets أو متغيرات بيئة):
-  TG_TOKEN, TG_CHAT_ID, WEBOOK_STATE (اختياري),
-  TWOCAPTCHA_API_KEY (اختياري), PROXY_SERVER, PROXY_USERNAME, PROXY_PASSWORD (اختياري)
+الأسرار (GitHub Secrets أو متغيرات بيئة): TG_TOKEN, TG_CHAT_ID, WEBOOK_STATE (اختياري)
 """
 
 import base64
@@ -20,195 +18,16 @@ import gzip
 import json
 import os
 import random
-import re
 import string
 import sys
 import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlparse
 
 RIYADH = timezone(timedelta(hours=3))
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(HERE, "state.json")
-
-TWOCAPTCHA_API_KEY = os.environ.get("TWOCAPTCHA_API_KEY", "").strip()
-TURNSTILE_RE = re.compile(r"turnstile|cf-turnstile|challenges\.cloudflare\.com/turnstile|فحص أمني سريع", re.I)
-
-COOKIE_DISMISS_JS = """() => {
-  const words = ['accept', 'agree', 'allow', 'close', 'got it', 'ok', 'موافق', 'قبول', 'إغلاق', 'حسناً', 'حسنا'];
-  for (const btn of document.querySelectorAll('button, [role="button"]')) {
-    const r = btn.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) continue;
-    const t = (btn.innerText || btn.getAttribute('aria-label') || '').trim().toLowerCase();
-    if (!t || t.length > 40) continue;
-    if (words.some(w => t === w || t.startsWith(w + ' '))) {
-      try { btn.click(); } catch (_) {}
-    }
-  }
-}"""
-
-TURNSTILE_SITEKEY_JS = """() => {
-  const el = document.querySelector('[data-sitekey], .cf-turnstile, iframe[src*="turnstile"]');
-  if (el) {
-    const k = el.getAttribute('data-sitekey') || new URL(el.src || 'http://x', location.href).searchParams.get('sitekey');
-    if (k) return k;
-  }
-  for (const f of document.querySelectorAll('iframe')) {
-    try {
-      const m = (f.src || '').match(/[?&](?:sitekey|k)=([^&]+)/i);
-      if (m) return decodeURIComponent(m[1]);
-    } catch (_) {}
-  }
-  return null;
-}"""
-
-TURNSTILE_INJECT_JS = """(token) => {
-  let applied = false;
-  for (const inp of document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]')) {
-    inp.value = token;
-    inp.dispatchEvent(new Event('input', {bubbles: true}));
-    inp.dispatchEvent(new Event('change', {bubbles: true}));
-    applied = true;
-  }
-  const host = document.querySelector('.cf-turnstile[data-callback], [data-sitekey][data-callback]');
-  const cbName = host && host.getAttribute('data-callback');
-  if (cbName && typeof window[cbName] === 'function') {
-    window[cbName](token);
-    applied = true;
-  }
-  return applied;
-}"""
-
-
-def build_proxy():
-    """يبني إعداد البروكسي من PROXY_SERVER و PROXY_USERNAME و PROXY_PASSWORD."""
-    server = (os.environ.get("PROXY_SERVER") or "").strip()
-    if not server:
-        return None
-    if "://" not in server:
-        server = "http://" + server
-    cfg = {"server": server}
-    username = (os.environ.get("PROXY_USERNAME") or "").strip()
-    password = (os.environ.get("PROXY_PASSWORD") or "").strip()
-    if username:
-        cfg["username"] = username
-    if password:
-        cfg["password"] = password
-    return cfg
-
-
-PROXY_CFG = build_proxy()
-
-
-def proxy_for_2captcha():
-    """يحوّل إعداد البروكسي لصيغة 2Captcha ليتطابق عنوان الـ IP مع المتصفح."""
-    if not PROXY_CFG or not PROXY_CFG.get("server"):
-        return None
-    u = urlparse(PROXY_CFG["server"])
-    ptype = (u.scheme or "HTTP").upper()
-    if ptype not in ("HTTP", "HTTPS", "SOCKS4", "SOCKS5"):
-        ptype = "HTTP"
-    hostport = f"{u.hostname}:{u.port}" if u.port else (u.hostname or "")
-    if not hostport:
-        return None
-    user, pwd = PROXY_CFG.get("username"), PROXY_CFG.get("password")
-    uri = f"{user}:{pwd}@{hostport}" if (user and pwd) else hostport
-    return {"type": ptype, "uri": uri}
-
-
-def dismiss_cookies_fast(page):
-    """يغلق نوافذ الكوكيز/الإشعارات البسيطة دون التأثير على منطق الصفحة."""
-    try:
-        page.evaluate(COOKIE_DISMISS_JS)
-    except Exception:
-        pass
-
-
-def page_frames(page):
-    out = []
-    for fr in [page.main_frame] + list(page.frames):
-        if fr not in out:
-            out.append(fr)
-    return out
-
-
-def has_turnstile(page):
-    """يتحقق من وجود تحدي Turnstile في الصفحة أو إطاراتها."""
-    try:
-        title = page.title()
-        html = page.content()[:8000]
-        body = (page.locator("body").inner_text(timeout=3000) or "")[:800]
-    except Exception:
-        title, html, body = "", "", ""
-    if TURNSTILE_RE.search(title + " " + body + " " + html):
-        return True
-    for fr in page_frames(page):
-        try:
-            if "turnstile" in (fr.url or "").lower():
-                return True
-            if TURNSTILE_RE.search(fr.content()[:4000]):
-                return True
-        except Exception:
-            continue
-    return False
-
-
-def solve_turnstile_if_present(page, fallback_url):
-    """يحل Turnstile عبر 2Captcha ويحقن التوكن إذا ظهر تحدي Turnstile."""
-    if not has_turnstile(page):
-        return False
-    if not TWOCAPTCHA_API_KEY:
-        print("تنبيه: ظهر Turnstile لكن TWOCAPTCHA_API_KEY غير مضبوط")
-        return False
-    try:
-        from twocaptcha import TwoCaptcha
-    except ImportError:
-        print("تنبيه: ظهر Turnstile لكن مكتبة 2captcha-python غير مثبتة")
-        return False
-
-    sitekey = None
-    for _ in range(5):
-        for fr in page_frames(page):
-            try:
-                k = fr.evaluate(TURNSTILE_SITEKEY_JS)
-                if k:
-                    sitekey = k
-                    break
-            except Exception:
-                continue
-        if sitekey:
-            break
-        page.wait_for_timeout(1000)
-
-    if not sitekey:
-        print("تنبيه: تعذر العثور على Turnstile sitekey")
-        return False
-
-    try:
-        kwargs = {"sitekey": sitekey, "url": page.url or fallback_url}
-        px = proxy_for_2captcha()
-        if px:
-            kwargs["proxy"] = px
-        res = TwoCaptcha(TWOCAPTCHA_API_KEY).turnstile(**kwargs)
-        token = (res or {}).get("code")
-    except Exception as e:
-        print("فشل حل Turnstile عبر 2Captcha:", e)
-        return False
-
-    if not token:
-        print("2Captcha لم يُرجع توكن Turnstile")
-        return False
-
-    for fr in page_frames(page):
-        try:
-            fr.evaluate(TURNSTILE_INJECT_JS, token)
-        except Exception:
-            continue
-    dismiss_cookies_fast(page)
-    page.wait_for_timeout(2500)
-    return True
 
 
 # ───────────────────────── الخطوة 1: قراءة الإعدادات ─────────────────────────
@@ -427,7 +246,6 @@ def load_webook_state(raw):
         fixed.append(ck)
     return {"cookies": fixed, "origins": origins}
 
-
 JS_FETCH = """async (u) => {
   const r = await fetch(u, {credentials: 'omit'});
   const b = new Uint8Array(await r.arrayBuffer());
@@ -441,8 +259,6 @@ class Watcher:
     def __init__(self, pw, settings, headless):
         self.s = settings
         launch = dict(headless=headless, args=["--disable-blink-features=AutomationControlled"])
-        if PROXY_CFG:
-            launch["proxy"] = PROXY_CFG
         try:
             self.browser = pw.chromium.launch(channel="chrome", **launch)
         except Exception:
@@ -466,24 +282,29 @@ class Watcher:
             pass
 
     def open(self, timeout=120):
-        """يفتح صفحة الحجز، يغلق الكوكيز، يحل Turnstile إن ظهرت، ويستنى طلب items."""
+        """يفتح صفحة الحجز ويستنى طلب items. يرجّع True إذا نجح."""
         self.items_url, self.first_body = None, None
         self.page.goto(self.s["url"], wait_until="domcontentloaded", timeout=90_000)
-        self.page.wait_for_timeout(1500)
-        dismiss_cookies_fast(self.page)
-        solved_ts = solve_turnstile_if_present(self.page, self.s["url"])
-        if solved_ts:
-            dismiss_cookies_fast(self.page)
         end = time.time() + timeout
         while time.time() < end:
             if self.items_url:
                 self.loaded_at = time.time()
                 return True
-            if not solved_ts and has_turnstile(self.page):
-                solved_ts = True
-                if solve_turnstile_if_present(self.page, self.s["url"]):
-                    dismiss_cookies_fast(self.page)
+            self.close_cookies()
             self.page.wait_for_timeout(1000)
+        return False
+
+    def close_cookies(self):
+        """يغلق نافذة الكوكيز (يضغط رفض غير الضرورية، أو القبول إذا ما لقى الرفض)."""
+        for label in ("Reject all non-essential", "رفض جميع غير الضرورية", "رفض غير الضرورية",
+                      "Reject all", "رفض الكل", "Accept all", "قبول الكل"):
+            try:
+                btn = self.page.get_by_role("button", name=label, exact=False).first
+                if btn.is_visible(timeout=300):
+                    btn.click(timeout=2000)
+                    return True
+            except Exception:
+                pass
         return False
 
     def chart_frame(self):
@@ -543,8 +364,6 @@ def main():
 
     state = load_state()
     print(f"مراقبة: {'الكل' if s['watch_all'] else ','.join(sorted(s['sections']))}")
-    if PROXY_CFG:
-        print(f"البروكسي: {PROXY_CFG['server']}")
 
     with sync_playwright() as pw:
         w = None
