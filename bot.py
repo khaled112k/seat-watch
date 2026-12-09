@@ -686,16 +686,44 @@ def should_block(url, resource_type):
     return any(host == d or host.endswith("." + d) for d in BLOCK_DOMAINS)
 
 
+MAP_CACHE = {}
+
+
+def is_map_data(url):
+    """طلب شكل خريطة الملعب (ثابت ما يتغير) — نحمّله مرة وحدة بس."""
+    u = urllib.parse.urlparse(url)
+    return u.hostname == "api.seatcloud.com" and "/map/" in u.path and u.path.endswith("/data")
+
+
 def block_heavy(route):
-    """يمنع الصور والفيديو والخطوط وأكواد التتبع (ما تحتاجها المراقبة) عشان نوفر بيانات البروكسي."""
+    """يمنع الصور والفيديو والخطوط وأكواد التتبع، ويحفظ خريطة الملعب أول مرة بس، عشان نوفر بيانات البروكسي."""
     try:
         req = route.request
         if should_block(req.url, req.resource_type):
             route.abort()
-        else:
-            route.continue_()
+            return
+        if req.method == "GET" and is_map_data(req.url):
+            key = urllib.parse.urlparse(req.url).path
+            cached = MAP_CACHE.get(key)
+            if cached is None:
+                resp = route.fetch()
+                body = resp.body()
+                headers = {k: v for k, v in resp.headers.items()
+                           if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")}
+                if resp.status == 200 and body:
+                    MAP_CACHE[key] = (headers, body)
+                    print(f"حفظنا خريطة الملعب ({len(body) // 1024} KB) — التجديدات الجاية بدون تحميلها")
+                route.fulfill(status=resp.status, headers=headers, body=body)
+            else:
+                headers, body = cached
+                route.fulfill(status=200, headers=headers, body=body)
+            return
+        route.continue_()
     except Exception:
-        pass
+        try:
+            route.continue_()
+        except Exception:
+            pass
 
 
 class Watcher:
@@ -898,7 +926,8 @@ def main():
     headless = os.environ.get("HEADLESS", "1") != "0"
     run_minutes = float(os.environ.get("RUN_MINUTES", "0"))
     stop_at = time.time() + run_minutes * 60 if run_minutes else float("inf")
-    refresh_every = lambda: random.uniform(8 * 60, 9.5 * 60)
+    # الصفحة تتجدد بنفسها لما يخلص المؤقت ويلتقط البوت التوكن الجديد تلقائياً — تجديدنا احتياط بس
+    refresh_every = lambda: random.uniform(25 * 60, 30 * 60)
 
     if not in_window(s):
         print("خارج وقت المراقبة، خروج.")
@@ -919,6 +948,7 @@ def main():
         fail_since = 0
         fail_notified = False
         glitch = 0
+        fetch_fails = 0
         try:
             w = Watcher(pw, s, headless, is_patchright=is_patchright)
             while time.time() < stop_at and in_window(s):
@@ -942,15 +972,28 @@ def main():
                     fail_notified = False
                     next_refresh = time.time() + refresh_every()
 
+                url_before = w.items_url
                 try:
                     status, items = w.fetch_items()
                 except Exception as e:
                     print("خطأ في الجلب:", e)
                     status, items = -1, None
                 if items is None:
+                    if w.items_url and w.items_url != url_before:
+                        # الصفحة تجددت بنفسها وجابت توكن جديد — نكمل بدون ما نجدد
+                        print("الصفحة تجددت بنفسها — نكمل بالتوكن الجديد")
+                        time.sleep(2)
+                        continue
+                    fetch_fails += 1
+                    if fetch_fails < 3:
+                        # يمكن الصفحة في نص تجديدها — ننتظر شوي ونعيد
+                        time.sleep(5)
+                        continue
                     print("status", status, "→ تجديد الصفحة")
+                    fetch_fails = 0
                     next_refresh = 0
                     continue
+                fetch_fails = 0
 
                 counts = count_by_section(items)
                 # فلتر الخلل: إذا نزل مجموع المتاح فجأة أكثر من النص نتجاهل القراءة (لين 3 مرات ورا بعض)
