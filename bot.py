@@ -421,13 +421,16 @@ def load_settings(path=os.path.join(HERE, "settings.txt")):
 
     secs = raw.get("المربعات", "الكل").strip()
     watch_all = secs in ("الكل", "all", "ALL", "*", "")
-    sections = set() if watch_all else {s.strip().upper() for s in secs.split(",") if s.strip()}
+    names = [] if watch_all else [s.strip().upper() for s in secs.split(",") if s.strip()]
+    sections = {s for s in names if not s.endswith("*")}
+    patterns = [s[:-1] for s in names if s.endswith("*")]  # C* = كل مربعات C
 
     return {
         "url": raw["رابط_المباراة"],
         "name": raw.get("اسم_المباراة", "المباراة"),
         "watch_all": watch_all,
         "sections": sections,
+        "patterns": patterns,
         "interval": float(raw.get("الفحص_كل_ثانية", "5")),
         "start_hour": int(raw.get("ساعة_البداية", "0")),
         "end_hour": int(raw.get("ساعة_النهاية", "24")),
@@ -436,6 +439,28 @@ def load_settings(path=os.path.join(HERE, "settings.txt")):
         "photo": raw.get("صورة_مع_التنبيه", "نعم").strip() in ("نعم", "yes", "1", "true"),
         "start_summary": raw.get("ملخص_عند_البداية", "نعم").strip() in ("نعم", "yes", "1", "true"),
     }
+
+
+def is_watched(sec, settings):
+    """هل المربع ضمن المراقبة؟ (اسم كامل مثل C3، أو نمط مثل C* = كل مربعات C)"""
+    if settings["watch_all"]:
+        return True
+    if sec in settings["sections"]:
+        return True
+    return any(re.fullmatch(re.escape(p) + r"\d+", sec) for p in settings.get("patterns", []))
+
+
+def watched_names(settings, *dicts):
+    names = set() if settings["watch_all"] else set(settings["sections"])
+    for d in dicts:
+        names |= {k for k in d if is_watched(k, settings)}
+    return names
+
+
+def watch_label(settings):
+    if settings["watch_all"]:
+        return "الكل"
+    return "، ".join(sorted(settings["sections"]) + [p + "*" for p in settings.get("patterns", [])])
 
 
 # ───────────────────────── الخطوة 2: فك بيانات seatcloud ─────────────────────────
@@ -461,6 +486,17 @@ def count_by_section(items):
     return out
 
 
+def alloc_by_section(items):
+    """قناة البيع (allocationName) لكل مربع فيه تذاكر."""
+    out = {}
+    for it in items:
+        sec = str(it.get("section") or "?").strip().upper()
+        name = it.get("allocationName")
+        if name and (it.get("availableCount") or 0) > 0:
+            out.setdefault(sec, set()).add(str(name))
+    return out
+
+
 def fresh_trace_url(items_url):
     u = urllib.parse.urlparse(items_url)
     q = urllib.parse.parse_qsl(u.query, keep_blank_values=True)
@@ -473,11 +509,12 @@ def fresh_trace_url(items_url):
 def find_new_drops(counts, state, settings, now):
     prev = state.setdefault("prev", {})
     zero_since = state.setdefault("zero_since", {})
+    zero_streak = state.setdefault("zero_streak", {})
     alerted = state.setdefault("alerted", {})
     first_run = not state.get("initialized")
     gap = settings["repeat_gap_min"] * 60
 
-    watched = (set(counts) | set(prev)) if settings["watch_all"] else settings["sections"]
+    watched = watched_names(settings, counts, prev)
     drops = []
 
     for sec in sorted(watched):
@@ -485,10 +522,15 @@ def find_new_drops(counts, state, settings, now):
         old_n = prev.get(sec, 0)
 
         if now_n == 0:
+            # ما نعتبر المربع خلص إلا إذا طلع صفر 3 فحوصات ورا بعض (يمنع التنبيهات الغلط)
+            zero_streak[sec] = zero_streak.get(sec, 0) + 1
+            if old_n > 0 and zero_streak[sec] < 3:
+                continue
             zero_since.setdefault(sec, now)
             if sec in alerted and now - zero_since[sec] >= gap:
                 alerted.pop(sec, None)
         else:
+            zero_streak.pop(sec, None)
             was_zero_for = now - zero_since.pop(sec, now) if old_n == 0 else 0
             if first_run:
                 pass
@@ -556,11 +598,12 @@ def tg_photo(png: bytes, caption):
 
 
 def summary_texts(settings, counts):
-    secs = counts if settings["watch_all"] else {k: counts.get(k, 0) for k in settings["sections"]}
+    secs = counts if settings["watch_all"] else {k: counts.get(k, 0) for k in watched_names(settings, counts)}
     rows = sorted(secs.items(), key=lambda kv: (-kv[1], kv[0]))
     avail = [(k, v) for k, v in rows if v > 0]
     empty = [k for k, v in rows if v == 0]
     head = [f"✅ seat-watch بدأ المراقبة — {settings['name']}",
+            f"المربعات المراقبة: {watch_label(settings)}",
             f"المتاح الحين: {sum(v for _, v in avail)} تذكرة في {len(avail)} مربع", ""]
     body = [f"{k}: {v}" for k, v in avail]
     if empty:
@@ -574,10 +617,11 @@ def summary_texts(settings, counts):
     return msgs
 
 
-def alert_text(settings, drops):
+def alert_text(settings, drops, allocs=None):
     match_url = settings["url"].rsplit("/book", 1)[0]
     lines = [f"🎟 {settings['name']}", "تم طرح تذاكر", "", "المربعات المطروحة:"]
-    lines += [f"• {sec} — {n} تذكرة" for sec, n in drops]
+    lines += [f"• {sec} — {n} تذكرة" + (f" ({'، '.join(sorted(allocs[sec]))})" if allocs and allocs.get(sec) else "")
+              for sec, n in drops]
     lines += ["", "رابط المباراة:", match_url]
     return "\n".join(lines)
 
@@ -791,6 +835,15 @@ def in_window(s, now=None):
     return s["start_hour"] <= h < s["end_hour"]
 
 
+def safe_open(w):
+    """يفتح الصفحة، وإذا صار خطأ (مثل ERR_ABORTED) يعتبرها محاولة فاشلة بدل ما يطيح البوت."""
+    try:
+        return w.open()
+    except Exception as e:
+        print("فشل فتح الصفحة:", e)
+        return False
+
+
 def main():
     try:
         from patchright.sync_api import sync_playwright
@@ -812,7 +865,8 @@ def main():
         return
 
     state = load_state()
-    print(f"مراقبة: {'الكل' if s['watch_all'] else ','.join(sorted(s['sections']))}")
+    state["initialized"] = False  # أول قراءة في كل دورة بدون تنبيه
+    print(f"مراقبة: {watch_label(s)}")
     if PROXY_CFG:
         print(f"البروكسي: {PROXY_CFG['server']}")
     print(f"2Captcha: {'مفعّل' if TWOCAPTCHA_API_KEY else 'غير مضبوط'}")
@@ -822,22 +876,30 @@ def main():
         fails = 0
         next_refresh = 0
         summary_sent = False
+        fail_since = 0
+        fail_notified = False
+        glitch = 0
         try:
             w = Watcher(pw, s, headless, is_patchright=is_patchright)
             while time.time() < stop_at and in_window(s):
                 if w.items_url is None or time.time() >= next_refresh:
-                    if not w.open():
+                    if not safe_open(w):
                         fails += 1
+                        fail_since = fail_since or time.time()
                         shot = w.screenshot()
                         extra = " (Cloudflare أعطى 600010 — أضف بروكسي سكني PROXY_SERVER أو TWOCAPTCHA_API_KEY)" if w.last_600010 else ""
                         msg = f"⚠️ seat-watch: ما تحمّلت خريطة المقاعد (محاولة {fails}){extra}."
-                        if fails in (1, 3) or fails % 10 == 0:
+                        # ما نرسل إلا إذا استمرت المشكلة 10 دقائق، وبعدها كل 10 محاولات
+                        if time.time() - fail_since >= 600 and (not fail_notified or fails % 10 == 0):
                             tg_photo(shot, msg) if shot else tg_text(msg)
+                            fail_notified = True
                         time.sleep(min(60 * fails, 600))
                         continue
-                    if fails >= 1:
+                    if fail_notified:
                         tg_text("✅ seat-watch: رجعت الخريطة تشتغل.")
                     fails = 0
+                    fail_since = 0
+                    fail_notified = False
                     next_refresh = time.time() + refresh_every()
 
                 try:
@@ -851,6 +913,16 @@ def main():
                     continue
 
                 counts = count_by_section(items)
+                # فلتر الخلل: إذا نزل مجموع المتاح فجأة أكثر من النص نتجاهل القراءة (لين 3 مرات ورا بعض)
+                total = sum(counts.values())
+                last_total = state.get("last_total", 0)
+                if last_total and total < last_total * 0.5 and glitch < 2:
+                    glitch += 1
+                    print(f"قراءة مشكوك فيها ({total} بدل {last_total}) — تجاهلناها")
+                    time.sleep(s["interval"])
+                    continue
+                glitch = 0
+                state["last_total"] = total
                 if not summary_sent and s["start_summary"]:
                     for m in summary_texts(s, counts):
                         tg_text(m)
@@ -861,7 +933,7 @@ def main():
                 print(f"{stamp} متاح {sum(counts.values())} في {sum(1 for v in counts.values() if v)} مربع"
                       + (f" | تنبيه: {drops}" if drops else ""))
                 if drops:
-                    text = alert_text(s, drops)
+                    text = alert_text(s, drops, alloc_by_section(items))
                     shot = w.screenshot() if s["photo"] else None
                     tg_photo(shot, text) if shot else tg_text(text)
 
