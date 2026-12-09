@@ -9,6 +9,11 @@ on:
 permissions:
   contents: write
 
+# نسخة وحدة بس من البوت في نفس الوقت (الجدولة تنتظر لين تخلص الدورة الحالية)
+concurrency:
+  group: seat-watch
+  cancel-in-progress: false
+
 jobs:
   watch:
     runs-on: ubuntu-latest
