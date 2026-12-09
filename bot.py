@@ -432,6 +432,9 @@ def load_settings(path=os.path.join(HERE, "settings.txt")):
         "sections": sections,
         "patterns": patterns,
         "interval": float(raw.get("الفحص_كل_ثانية", "5")),
+        "peak_from": int(raw.get("ساعة_الذروة_من", "0")),
+        "peak_to": int(raw.get("ساعة_الذروة_الى", "24")),
+        "off_interval": float(raw.get("الفحص_خارج_الذروة", raw.get("الفحص_كل_ثانية", "5"))),
         "start_hour": int(raw.get("ساعة_البداية", "0")),
         "end_hour": int(raw.get("ساعة_النهاية", "24")),
         "repeat_gap_min": float(raw.get("منع_التكرار_دقيقة", "30")),
@@ -866,6 +869,12 @@ def in_window(s, now=None):
     return s["start_hour"] <= h < s["end_hour"]
 
 
+def current_interval(s, now=None):
+    """كل كم ثانية يفحص الحين: وقت الذروة (مثلاً 14-22) أسرع، وباقي اليوم أبطأ."""
+    h = (now or datetime.now(RIYADH)).hour
+    return s["interval"] if s["peak_from"] <= h < s["peak_to"] else s["off_interval"]
+
+
 def safe_open(w):
     """يفتح الصفحة، وإذا صار خطأ (مثل ERR_ABORTED) يعتبرها محاولة فاشلة بدل ما يطيح البوت."""
     try:
@@ -968,7 +977,7 @@ def main():
                     shot = w.screenshot() if s["photo"] else None
                     tg_photo(shot, text) if shot else tg_text(text)
 
-                time.sleep(s["interval"] * random.uniform(0.85, 1.15))
+                time.sleep(current_interval(s) * random.uniform(0.85, 1.15))
         except Exception as e:
             tg_text(f"⚠️ seat-watch توقف بخطأ: {e}")
             raise
