@@ -664,6 +664,37 @@ JS_FETCH = r"""async (u) => {
 }"""
 
 
+# ───────────────────────── توفير بيانات البروكسي ─────────────────────────
+BLOCK_TYPES = {"image", "media", "font"}
+BLOCK_DOMAINS = ("google-analytics.com", "googletagmanager.com", "doubleclick.net", "facebook.net",
+                 "facebook.com", "tiktok.com", "snapchat.com", "sc-static.net", "hotjar.com", "hotjar.io",
+                 "clarity.ms", "crazyegg.com", "amplitude.com", "adform.net", "ads-twitter.com",
+                 "analytics.twitter.com", "t.co", "app-us1.com", "cloudflareinsights.com")
+# ملفات ثابتة تتحمّل بدون بروكسي (ما تحتاج IP سكني)
+PROXY_BYPASS = "wbk-assets.webook.com,wbk-assets-backup.s3.eu-west-1.amazonaws.com,r2.webook.com"
+
+
+def should_block(url, resource_type):
+    host = urllib.parse.urlparse(url).hostname or ""
+    if "challenges.cloudflare.com" in host:
+        return False
+    if resource_type in BLOCK_TYPES:
+        return True
+    return any(host == d or host.endswith("." + d) for d in BLOCK_DOMAINS)
+
+
+def block_heavy(route):
+    """يمنع الصور والفيديو والخطوط وأكواد التتبع (ما تحتاجها المراقبة) عشان نوفر بيانات البروكسي."""
+    try:
+        req = route.request
+        if should_block(req.url, req.resource_type):
+            route.abort()
+        else:
+            route.continue_()
+    except Exception:
+        pass
+
+
 class Watcher:
     def __init__(self, pw, settings, headless, is_patchright=False):
         self.s = settings
@@ -672,7 +703,7 @@ class Watcher:
             launch["args"].append("--disable-blink-features=AutomationControlled")
             launch["ignore_default_args"] = ["--enable-automation"]
         if PROXY_CFG:
-            launch["proxy"] = PROXY_CFG
+            launch["proxy"] = dict(PROXY_CFG, bypass=PROXY_BYPASS)
         try:
             self.browser = pw.chromium.launch(channel="chrome", **launch)
         except Exception:
@@ -690,6 +721,7 @@ class Watcher:
             )
         self.ctx = self.browser.new_context(**ctx_kwargs)
         self.ctx.add_init_script(TURNSTILE_HOOK_JS)
+        self.ctx.route("**/*", block_heavy)  # توفير بيانات البروكسي
         self.page = self.ctx.new_page()
         self.items_url = None
         self.first_body = None
