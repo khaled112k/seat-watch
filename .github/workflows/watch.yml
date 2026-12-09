@@ -35,7 +35,7 @@ jobs:
       - name: Run seat-watch
         env:
           HEADLESS: "0"
-          RUN_MINUTES: "340"
+          RUN_MINUTES: "345"
           PYTHONUNBUFFERED: "1"
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
@@ -45,7 +45,20 @@ jobs:
           PROXY_USERNAME: ${{ secrets.PROXY_USERNAME }}
           PROXY_PASSWORD: ${{ secrets.PROXY_PASSWORD }}
         run: |
-          xvfb-run --auto-servernum --server-args="-screen 0 1400x1000x24" python bot.py
+          # يعيد تشغيل البوت تلقائياً إذا طاح، لين تخلص مدة الدورة
+          END=$(( $(date +%s) + RUN_MINUTES * 60 ))
+          CRASHES=0
+          while [ "$(date +%s)" -lt "$END" ]; do
+            export RUN_MINUTES=$(( (END - $(date +%s)) / 60 ))
+            [ "$RUN_MINUTES" -lt 2 ] && break
+            if xvfb-run --auto-servernum --server-args="-screen 0 1400x1000x24" python bot.py; then
+              break
+            fi
+            CRASHES=$(( CRASHES + 1 ))
+            WAIT=$(( CRASHES * 60 > 600 ? 600 : CRASHES * 60 ))
+            echo "البوت طاح (مرة $CRASHES) — نعيد تشغيله بعد $WAIT ثانية"
+            sleep "$WAIT"
+          done
 
       - name: Save state.json
         if: always()
@@ -53,7 +66,7 @@ jobs:
           if [ -f state.json ]; then
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
-            git add state.json
+            git add -f state.json
             git diff --staged --quiet || git commit -m "chore: update state.json"
             git push
           fi
