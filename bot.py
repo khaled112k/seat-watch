@@ -980,14 +980,16 @@ def main():
                     status, items = -1, None
                 if items is None:
                     if w.items_url and w.items_url != url_before:
-                        # الصفحة تجددت بنفسها وجابت توكن جديد — نكمل بدون ما نجدد
+                        # الصفحة تجددت بنفسها وجابت توكن جديد — نكمل على طول
                         print("الصفحة تجددت بنفسها — نكمل بالتوكن الجديد")
-                        time.sleep(2)
                         continue
                     fetch_fails += 1
-                    if fetch_fails < 3:
-                        # يمكن الصفحة في نص تجديدها — ننتظر شوي ونعيد
-                        time.sleep(5)
+                    if fetch_fails < 2:
+                        # ننتظر ثانيتين بس: يمكن الصفحة في نص تجديدها
+                        try:
+                            w.page.wait_for_timeout(2000)
+                        except Exception:
+                            time.sleep(2)
                         continue
                     print("status", status, "→ تجديد الصفحة")
                     fetch_fails = 0
@@ -1020,7 +1022,17 @@ def main():
                     shot = w.screenshot() if s["photo"] else None
                     tg_photo(shot, text) if shot else tg_text(text)
 
-                time.sleep(current_interval(s) * random.uniform(0.85, 1.15))
+                # ننتظر للفحص الجاي بطريقة تخلي الصفحة تتجدد بنفسها بدون ما تعلق،
+                # وإذا جابت توكن جديد نفحص على طول
+                wait_until = time.time() + current_interval(s) * random.uniform(0.85, 1.15)
+                token_before = w.items_url
+                while time.time() < wait_until:
+                    try:
+                        w.page.wait_for_timeout(1000)
+                    except Exception:
+                        time.sleep(1)
+                    if w.items_url != token_before:
+                        break
         except Exception as e:
             tg_text(f"⚠️ seat-watch توقف بخطأ: {e}")
             raise
