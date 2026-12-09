@@ -619,9 +619,8 @@ def summary_texts(settings, counts):
 
 def alert_text(settings, drops, allocs=None):
     match_url = settings["url"].rsplit("/book", 1)[0]
-    lines = [f"🎟 {settings['name']}", "تم طرح تذاكر", "", "المربعات المطروحة:"]
-    lines += [f"• {sec} — {n} تذكرة" + (f" ({'، '.join(sorted(allocs[sec]))})" if allocs and allocs.get(sec) else "")
-              for sec, n in drops]
+    lines = [f"🎟 طرح دفعة تذاكر {settings['name']}", "", "الفئات المطروحة:"]
+    lines += [f"• {sec} — {n} تذكرة" for sec, n in drops]
     lines += ["", "رابط المباراة:", match_url]
     return "\n".join(lines)
 
