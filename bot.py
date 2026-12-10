@@ -31,7 +31,9 @@ from urllib.parse import urlparse
 
 RIYADH = timezone(timedelta(hours=3))
 HERE = os.path.dirname(os.path.abspath(__file__))
-STATE_FILE = os.path.join(HERE, "state.json")
+# كل مباراة لها مجلد في matches/ فيه settings.txt و state.json (يحددها الـ workflow)
+SETTINGS_FILE = os.path.join(HERE, os.environ.get("SETTINGS_FILE", "settings.txt"))
+STATE_FILE = os.path.join(HERE, os.environ.get("STATE_FILE", "state.json"))
 
 TWOCAPTCHA_API_KEY = os.environ.get("TWOCAPTCHA_API_KEY", "").strip()
 VISIBLE_CHALLENGE_RE = re.compile(
@@ -441,6 +443,7 @@ def load_settings(path=os.path.join(HERE, "settings.txt")):
         "min_increase": int(raw.get("تنبيه_عند_زيادة", "0")),
         "photo": raw.get("صورة_مع_التنبيه", "نعم").strip() in ("نعم", "yes", "1", "true"),
         "start_summary": raw.get("ملخص_عند_البداية", "نعم").strip() in ("نعم", "yes", "1", "true"),
+        "last_day": raw.get("آخر_يوم_للمراقبة", "").strip(),
     }
 
 
@@ -909,8 +912,11 @@ class Watcher:
 
 # ───────────────────────── الخطوة 6: الحلقة الرئيسية ─────────────────────────
 def in_window(s, now=None):
-    h = (now or datetime.now(RIYADH)).hour
-    return s["start_hour"] <= h < s["end_hour"]
+    now = now or datetime.now(RIYADH)
+    # بعد آخر يوم للمراقبة (يوم المباراة) يوقف البوت وما يعيد تشغيل نفسه
+    if s.get("last_day") and now.date().isoformat() > s["last_day"]:
+        return False
+    return s["start_hour"] <= now.hour < s["end_hour"]
 
 
 def current_interval(s, now=None):
@@ -938,7 +944,7 @@ def main():
         is_patchright = False
         print("محرك المتصفح: Playwright القياسي")
 
-    s = load_settings()
+    s = load_settings(SETTINGS_FILE)
     headless = os.environ.get("HEADLESS", "1") != "0"
     run_minutes = float(os.environ.get("RUN_MINUTES", "0"))
     stop_at = time.time() + run_minutes * 60 if run_minutes else float("inf")
@@ -1034,7 +1040,7 @@ def main():
                         shot = w.screenshot()
                         msg = ("⚠️ seat-watch: البوت يشوف 0 تذاكر في الملعب كله من 30 دقيقة. "
                                "إذا الخريطة في متصفحك فيها مربعات ملونة، فغالباً كوكيز ويبوك (WEBOOK_STATE) انتهت "
-                               "أو حساب البوت مو على فريق الهلال — حدّث WEBOOK_STATE بكوكيز جديدة.")
+                               "أو حساب البوت مو على الفريق الصحيح — حدّث WEBOOK_STATE بكوكيز جديدة.")
                         tg_photo(shot, msg) if shot else tg_text(msg)
                 else:
                     zero_all_since = 0
