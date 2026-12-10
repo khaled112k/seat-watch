@@ -697,6 +697,50 @@ def should_block(url, resource_type):
 
 MAP_CACHE = {}
 
+# ── قياس استهلاك البروكسي: كم KB مر من البروكسي ومن أي موقع ──
+PROXY_STATS = {}          # host -> [bytes, requests]
+PROXY_T0 = time.time()
+FROM_CACHE = set()        # طلبات رجعت من الكاش (ما مرت على الشبكة)
+_last_proxy_report = [time.time()]
+
+
+def _bypassed(host):
+    return any(host == h or host.endswith("." + h) for h in PROXY_BYPASS.split(","))
+
+
+def count_proxy(req):
+    """يحسب حجم كل طلب خلص ومر من البروكسي (الهيدرز + المحتوى المضغوط)."""
+    try:
+        if not PROXY_CFG:
+            return
+        if req.url in FROM_CACHE:
+            FROM_CACHE.discard(req.url)
+            return
+        host = urllib.parse.urlparse(req.url).hostname or ""
+        if not host or _bypassed(host):
+            return
+        z = req.sizes()
+        n = sum(max(0, z.get(k, 0)) for k in
+                ("requestHeadersSize", "requestBodySize", "responseHeadersSize", "responseBodySize"))
+        st = PROXY_STATS.setdefault(host, [0, 0])
+        st[0] += n
+        st[1] += 1
+    except Exception:
+        pass
+
+
+def proxy_report(force=False, every=900):
+    """يطبع ملخص الاستهلاك كل 15 دقيقة في سجل التشغيل."""
+    if not PROXY_CFG or (not force and time.time() - _last_proxy_report[0] < every):
+        return
+    _last_proxy_report[0] = time.time()
+    total = sum(v[0] for v in PROXY_STATS.values())
+    hrs = max((time.time() - PROXY_T0) / 3600, 1e-6)
+    top = sorted(PROXY_STATS.items(), key=lambda kv: -kv[1][0])[:8]
+    parts = "، ".join(f"{h}: {v[0] // 1024} KB/{v[1]} طلب" for h, v in top)
+    print(f"[استهلاك البروكسي] {total / 1048576:.1f} MB خلال {hrs * 60:.0f} دقيقة "
+          f"(≈ {total / 1048576 / hrs:.1f} MB/ساعة) — {parts}")
+
 
 def is_map_data(url):
     """طلب شكل خريطة الملعب (ثابت ما يتغير) — نحمّله مرة وحدة بس."""
@@ -725,6 +769,7 @@ def block_heavy(route):
                 route.fulfill(status=resp.status, headers=headers, body=body)
             else:
                 headers, body = cached
+                FROM_CACHE.add(req.url)
                 route.fulfill(status=200, headers=headers, body=body)
             return
         route.continue_()
@@ -762,6 +807,7 @@ class Watcher:
         self.ctx = self.browser.new_context(**ctx_kwargs)
         self.ctx.add_init_script(TURNSTILE_HOOK_JS)
         self.ctx.route("**/*", block_heavy)  # توفير بيانات البروكسي
+        self.ctx.on("requestfinished", count_proxy)  # قياس استهلاك البروكسي
         self.page = self.ctx.new_page()
         self.items_url = None
         self.first_body = None
@@ -994,6 +1040,7 @@ def main():
         try:
             w = Watcher(pw, s, headless, is_patchright=is_patchright)
             while time.time() < stop_at and in_window(s):
+                proxy_report()
                 if w.items_url is None or time.time() >= next_refresh:
                     if not safe_open(w):
                         fails += 1
@@ -1091,6 +1138,7 @@ def main():
             tg_text(f"⚠️ seat-watch توقف بخطأ: {e}")
             raise
         finally:
+            proxy_report(force=True)
             save_state(state)
             if w:
                 w.close()
