@@ -1,0 +1,102 @@
+name: مراقبة النصر والهلال
+
+on:
+  workflow_dispatch:
+  schedule:
+    # يعمل تلقائياً كل 6 ساعات (يمكنك تعديله أو حذفه إذا كنت تشغله يدوياً فقط)
+    - cron: "0 */6 * * *"
+
+permissions:
+  contents: write
+  actions: write
+
+# نسخة وحدة بس من البوت في نفس الوقت (الجدولة تنتظر لين تخلص الدورة الحالية)
+concurrency:
+  group: seat-watch-nassr-hilal
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    env:
+      MATCH: nassr-hilal
+      SETTINGS_FILE: matches/nassr-hilal/settings.txt
+      STATE_FILE: matches/nassr-hilal/state.json
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system & Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          patchright install chromium
+          patchright install-deps chromium
+
+      - name: Run seat-watch
+        env:
+          HEADLESS: "0"
+          RUN_MINUTES: "330"
+          PYTHONUNBUFFERED: "1"
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          WEBOOK_STATE: ${{ secrets.WEBOOK_STATE }}
+          TWOCAPTCHA_API_KEY: ${{ secrets.TWOCAPTCHA_API_KEY }}
+          PROXY_SERVER: ${{ secrets.PROXY_SERVER }}
+          PROXY_USERNAME: ${{ secrets.PROXY_USERNAME }}
+          PROXY_PASSWORD: ${{ secrets.PROXY_PASSWORD }}
+        run: |
+          # يعيد تشغيل البوت تلقائياً إذا طاح، لين تخلص مدة الدورة
+          echo "JOB_T0=$(date +%s)" >> "$GITHUB_ENV"
+          END=$(( $(date +%s) + RUN_MINUTES * 60 ))
+          CRASHES=0
+          while [ "$(date +%s)" -lt "$END" ]; do
+            export RUN_MINUTES=$(( (END - $(date +%s)) / 60 ))
+            [ "$RUN_MINUTES" -lt 2 ] && break
+            if timeout --signal=INT --kill-after=60 $(( RUN_MINUTES * 60 + 120 )) xvfb-run --auto-servernum --server-args="-screen 0 1400x1000x24" python bot.py; then
+              break
+            fi
+            CRASHES=$(( CRASHES + 1 ))
+            WAIT=$(( CRASHES * 60 > 600 ? 600 : CRASHES * 60 ))
+            echo "البوت طاح (مرة $CRASHES) — نعيد تشغيله بعد $WAIT ثانية"
+            sleep "$WAIT"
+          done
+
+      - name: حفظ الحالة
+        if: always()
+        run: |
+          if [ -f "$STATE_FILE" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add -f "$STATE_FILE"
+            if ! git diff --staged --quiet; then
+              git commit -q -m "chore: حفظ حالة $MATCH"
+              # المباريات تحفظ في نفس المستودع — نسحب آخر تحديث قبل الرفع عشان ما يتعارضون
+              for i in 1 2 3; do
+                git pull --rebase -q && git push -q && break
+                sleep $(( i * 5 ))
+              done
+            fi
+          fi
+
+      - name: تشغيل الدورة الجاية (مراقبة 24 ساعة بدون انقطاع)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RAN=$(( $(date +%s) - ${JOB_T0:-$(date +%s)} ))
+          if [ "$RAN" -ge 1200 ]; then
+            gh workflow run nassr-hilal.yml --ref "${{ github.ref_name }}"
+            echo "شغّلنا الدورة الجاية"
+          else
+            echo "الدورة قصيرة ($RAN ثانية) — ما نعيدها عشان ما تدخل في حلقة"
+          fi
