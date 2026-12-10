@@ -756,6 +756,7 @@ class Watcher:
         self.page = self.ctx.new_page()
         self.items_url = None
         self.first_body = None
+        self.items_urls = {}
         self.captured_sitekey = None
         self.last_600010 = False
         self.loaded_at = 0
@@ -775,8 +776,16 @@ class Watcher:
     def _on_response(self, resp):
         try:
             if "api.seatcloud.com" in resp.url and "/items" in resp.url and resp.status == 200:
+                key = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(resp.url).query)).get("allocations", "")
+                is_new = key not in self.items_urls
+                self.items_urls[key] = resp.url
                 self.items_url = resp.url
-                self.first_body = resp.body()
+                if is_new:
+                    try:
+                        n = len(decode_items(resp.body(), event_key_from_url(resp.url)))
+                    except Exception:
+                        n = -1
+                    print(f"التقطنا طلب مقاعد: {len(key.split(',')) if key else 0} قناة بيع، {n} عنصر")
         except Exception:
             pass
 
@@ -809,6 +818,7 @@ class Watcher:
     def open(self, timeout=120):
         """يفتح صفحة الحجز، يضغط على مربع التحقق، ويستخدم 2Captcha تلقائياً عند ظهور 600010."""
         self.items_url, self.first_body = None, None
+        self.items_urls = {}
         self.last_600010 = False
         self._navigate_and_recover_404()
         self.close_cookies()
@@ -823,6 +833,7 @@ class Watcher:
 
         while time.time() < end:
             if self.items_url:
+                self.page.wait_for_timeout(3000)  # ننتظر شوي لو الصفحة ترسل طلبات مقاعد ثانية
                 self.loaded_at = time.time()
                 return True
 
@@ -863,20 +874,25 @@ class Watcher:
         return None
 
     def fetch_items(self):
-        if self.first_body is not None:
-            body, self.first_body = self.first_body, None
-            return 200, decode_items(body, event_key_from_url(self.items_url))
-        url = fresh_trace_url(self.items_url)
+        """يجيب المقاعد من كل طلبات items اللي سوتها الصفحة (أحياناً ترسل أكثر من طلب، منها طلب فاضي) ويدمجها."""
+        merged, seen = [], set()
         fr = self.chart_frame()
-        if fr is not None:
-            res = fr.evaluate(JS_FETCH, url)
-            status, body = res["status"], base64.b64decode(res["b64"])
-        else:
-            r = self.ctx.request.get(url, headers={"referer": "https://chart.seatcloud.com/"})
-            status, body = r.status, r.body()
-        if status != 200:
-            return status, None
-        return 200, decode_items(body, event_key_from_url(url))
+        for base in list(self.items_urls.values()):
+            url = fresh_trace_url(base)
+            if fr is not None:
+                res = fr.evaluate(JS_FETCH, url)
+                status, body = res["status"], base64.b64decode(res["b64"])
+            else:
+                r = self.ctx.request.get(url, headers={"referer": "https://chart.seatcloud.com/"})
+                status, body = r.status, r.body()
+            if status != 200:
+                return status, None
+            for it in decode_items(body, event_key_from_url(url)) or []:
+                k = it.get("uuid") or (it.get("section"), it.get("name"))
+                if k not in seen:
+                    seen.add(k)
+                    merged.append(it)
+        return 200, merged
 
     def screenshot(self):
         try:
