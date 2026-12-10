@@ -444,11 +444,16 @@ def load_settings(path=os.path.join(HERE, "settings.txt")):
         "photo": raw.get("صورة_مع_التنبيه", "نعم").strip() in ("نعم", "yes", "1", "true"),
         "start_summary": raw.get("ملخص_عند_البداية", "نعم").strip() in ("نعم", "yes", "1", "true"),
         "last_day": raw.get("آخر_يوم_للمراقبة", "").strip(),
+        "kickoff": raw.get("بداية_المباراة", "").strip(),
+        "stop_before": int(raw.get("إيقاف_قبل_المباراة_دقيقة", "60") or 60),
+        "exclude": {x.strip().upper() for x in raw.get("مربعات_مستثناة", "").split(",") if x.strip()},
     }
 
 
 def is_watched(sec, settings):
     """هل المربع ضمن المراقبة؟ (اسم كامل مثل C3، أو نمط مثل C* = كل مربعات C)"""
+    if sec in settings.get("exclude", set()):
+        return False  # مربع مستثنى: ما ننبه عليه
     if settings["watch_all"]:
         return True
     if sec in settings["sections"]:
@@ -457,7 +462,7 @@ def is_watched(sec, settings):
 
 
 def watched_names(settings, *dicts):
-    names = set() if settings["watch_all"] else set(settings["sections"])
+    names = set() if settings["watch_all"] else set(settings["sections"]) - settings.get("exclude", set())
     for d in dicts:
         names |= {k for k in d if is_watched(k, settings)}
     return names
@@ -465,7 +470,8 @@ def watched_names(settings, *dicts):
 
 def watch_label(settings):
     if settings["watch_all"]:
-        return "الكل"
+        ex = settings.get("exclude")
+        return "الكل" + (f" ما عدا {'، '.join(sorted(ex))}" if ex else "")
     return "، ".join(sorted(settings["sections"]) + [p + "*" for p in settings.get("patterns", [])])
 
 
@@ -911,8 +917,20 @@ class Watcher:
 
 
 # ───────────────────────── الخطوة 6: الحلقة الرئيسية ─────────────────────────
+def stop_time(s):
+    """وقت انتهاء المراقبة: قبل بداية المباراة بـ (إيقاف_قبل_المباراة_دقيقة)، بتوقيت الرياض."""
+    if not s.get("kickoff"):
+        return None
+    ko = datetime.strptime(s["kickoff"], "%Y-%m-%d %H:%M").replace(tzinfo=RIYADH)
+    return ko - timedelta(minutes=s.get("stop_before", 60))
+
+
 def in_window(s, now=None):
     now = now or datetime.now(RIYADH)
+    # قبل بداية المباراة بساعة (أو حسب الإعداد) توقف المراقبة نهائياً
+    st = stop_time(s)
+    if st and now >= st:
+        return False
     # بعد آخر يوم للمراقبة (يوم المباراة) يوقف البوت وما يعيد تشغيل نفسه
     if s.get("last_day") and now.date().isoformat() > s["last_day"]:
         return False
@@ -1076,6 +1094,12 @@ def main():
             save_state(state)
             if w:
                 w.close()
+        # انتهى وقت المراقبة (قبل المباراة بساعة) — رسالة وحدة بس
+        st = stop_time(s)
+        if st and datetime.now(RIYADH) >= st and not state.get("ended_notified"):
+            tg_text(f"🏁 انتهت مراقبة {s['name']} — باقي ساعة على بداية المباراة.")
+            state["ended_notified"] = True
+            save_state(state)
 
 
 if __name__ == "__main__":
