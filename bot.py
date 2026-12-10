@@ -949,6 +949,8 @@ def main():
         fail_notified = False
         glitch = 0
         fetch_fails = 0
+        zero_all_since = 0
+        zero_warned_at = 0
         try:
             w = Watcher(pw, s, headless, is_patchright=is_patchright)
             while time.time() < stop_at and in_window(s):
@@ -1008,6 +1010,18 @@ def main():
                     continue
                 glitch = 0
                 state["last_total"] = total
+                # إذا البوت يشوف 0 تذاكر في الملعب كله 30 دقيقة، غالباً الجلسة فيها مشكلة — ننبهك (مرة كل 6 ساعات)
+                if total == 0:
+                    zero_all_since = zero_all_since or time.time()
+                    if time.time() - zero_all_since >= 1800 and time.time() - zero_warned_at >= 6 * 3600:
+                        zero_warned_at = time.time()
+                        shot = w.screenshot()
+                        msg = ("⚠️ seat-watch: البوت يشوف 0 تذاكر في الملعب كله من 30 دقيقة. "
+                               "إذا الخريطة في متصفحك فيها مربعات ملونة، فغالباً كوكيز ويبوك (WEBOOK_STATE) انتهت "
+                               "أو حساب البوت مو على فريق الهلال — حدّث WEBOOK_STATE بكوكيز جديدة.")
+                        tg_photo(shot, msg) if shot else tg_text(msg)
+                else:
+                    zero_all_since = 0
                 if not summary_sent and s["start_summary"]:
                     for m in summary_texts(s, counts):
                         tg_text(m)
