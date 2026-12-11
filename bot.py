@@ -683,7 +683,8 @@ BLOCK_DOMAINS = ("google-analytics.com", "googletagmanager.com", "doubleclick.ne
                  "clarity.ms", "crazyegg.com", "amplitude.com", "adform.net", "ads-twitter.com",
                  "analytics.twitter.com", "t.co", "app-us1.com", "cloudflareinsights.com")
 # ملفات ثابتة تتحمّل بدون بروكسي (ما تحتاج IP سكني)
-PROXY_BYPASS = "wbk-assets.webook.com,wbk-assets-backup.s3.eu-west-1.amazonaws.com,r2.webook.com"
+PROXY_BYPASS = ("wbk-assets.webook.com,wbk-assets-backup.s3.eu-west-1.amazonaws.com,r2.webook.com,"
+                "www.gstatic.com,chart.seatcloud.com,use.fontawesome.com")
 
 
 def should_block(url, resource_type):
