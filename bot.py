@@ -1124,3 +1124,45 @@ def main():
                                "إذا الخريطة في متصفحك فيها مربعات ملونة، فغالباً كوكيز ويبوك (WEBOOK_STATE) انتهت "
                                "أو حساب البوت مو على الفريق الصحيح — حدّث WEBOOK_STATE بكوكيز جديدة.")
                         tg_photo(shot, msg) if shot else tg_text(msg)
+                else:
+                    zero_all_since = 0
+                if not summary_sent and s["start_summary"]:
+                    for m in summary_texts(s, counts):
+                        tg_text(m)
+                    summary_sent = True
+                drops = find_new_drops(counts, state, s, time.time())
+                save_state(state)
+                stamp = datetime.now(RIYADH).strftime("%H:%M:%S")
+                print(f"{stamp} متاح {sum(counts.values())} في {sum(1 for v in counts.values() if v)} مربع"
+                      + (f" | تنبيه: {drops}" if drops else ""))
+                if drops:
+                    text = alert_text(s, drops, alloc_by_section(items))
+                    shot = w.screenshot() if s["photo"] else None
+                    tg_photo(shot, text) if shot else tg_text(text)
+
+                wait_until = time.time() + current_interval(s) * random.uniform(0.85, 1.15)
+                token_before = w.items_url
+                while time.time() < wait_until:
+                    try:
+                        w.page.wait_for_timeout(1000)
+                    except Exception:
+                        time.sleep(1)
+                    if w.items_url != token_before:
+                        break
+        except Exception as e:
+            tg_text(f"⚠️ seat-watch توقف بخطأ: {e}")
+            raise
+        finally:
+            proxy_report(force=True)
+            save_state(state)
+            if w:
+                w.close()
+        st = stop_time(s)
+        if st and datetime.now(RIYADH) >= st and not state.get("ended_notified"):
+            tg_text(f"🏁 انتهت مراقبة {s['name']} — باقي ساعة على بداية المباراة.")
+            state["ended_notified"] = True
+            save_state(state)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
