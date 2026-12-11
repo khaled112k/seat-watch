@@ -44,28 +44,44 @@ VISIBLE_CHALLENGE_RE = re.compile(
     re.I,
 )
 
-# اعتراض نظيف لكائن window.turnstile لحظة تعريفه دون تعديل خصائص المتصفح التي تسبب 600010
+# اعتراض شامل لكائن window.turnstile (عبر defineProperty + مراقب مستمر) لالتقاط callback مهما أعاد Cloudflare تعريفه
 TURNSTILE_HOOK_JS = r"""() => {
-  window.__cfTsInfo = window.__cfTsInfo || {};
+  window.__cfTsInfo = window.__cfTsInfo || { widgets: [] };
+  function resolveEl(container) {
+    try {
+      if (typeof container === 'string') return document.querySelector(container);
+      if (container && typeof container.getBoundingClientRect === 'function') return container;
+    } catch (_) {}
+    return null;
+  }
+  function resolveCb(cb) {
+    if (typeof cb === 'function') return cb;
+    if (typeof cb === 'string' && typeof window[cb] === 'function') return window[cb];
+    return null;
+  }
   function wrapTurnstile(ts) {
     if (!ts || typeof ts.render !== 'function' || ts.__hooked) return ts;
     ts.__hooked = true;
     const origRender = ts.render.bind(ts);
     ts.render = function(container, params) {
-      try {
-        window.__cfTsInfo.container = (typeof container === 'string')
-          ? document.querySelector(container)
-          : container;
-      } catch (_) {}
+      const el = resolveEl(container);
+      const entry = { container: el, params: params || {} };
+      if (el) window.__cfTsInfo.container = el;
       if (params && typeof params === 'object') {
-        if (params.sitekey) window.__cfTsInfo.sitekey = params.sitekey;
-        if (typeof params.callback === 'function') window.__cfTsInfo.callback = params.callback;
-        if (typeof params.callback === 'string' && typeof window[params.callback] === 'function') {
-          window.__cfTsInfo.callback = window[params.callback];
+        if (params.sitekey) {
+          window.__cfTsInfo.sitekey = params.sitekey;
+          entry.sitekey = params.sitekey;
+        }
+        const fn = resolveCb(params.callback);
+        if (fn) {
+          window.__cfTsInfo.callback = fn;
+          entry.callback = fn;
         }
       }
       const wid = origRender(container, params);
       window.__cfTsInfo.widgetId = wid;
+      entry.widgetId = wid;
+      window.__cfTsInfo.widgets.push(entry);
       return wid;
     };
     return ts;
@@ -79,6 +95,13 @@ TURNSTILE_HOOK_JS = r"""() => {
       set(val) { _ts = wrapTurnstile(val); }
     });
   } catch (_) {}
+  let checks = 0;
+  const iv = setInterval(() => {
+    if (window.turnstile && !window.turnstile.__hooked) {
+      window.turnstile = wrapTurnstile(window.turnstile);
+    }
+    if (++checks > 3000) clearInterval(iv);
+  }, 20);
 }"""
 
 # إغلاق شريط الكوكيز فقط (بدون كلمة close/إغلاق حتى لا يضغط زر X الخاص بنافذة الحجز)
@@ -128,33 +151,60 @@ TURNSTILE_SITEKEY_JS = r"""() => {
 
 TURNSTILE_INJECT_JS = r"""(token) => {
   let applied = false;
+  let callbacks = 0;
+  const calledFns = new Set();
+  function safeCall(fn) {
+    if (typeof fn !== 'function' || calledFns.has(fn)) return;
+    calledFns.add(fn);
+    try {
+      fn(token);
+      applied = true;
+      callbacks++;
+    } catch (_) {}
+  }
+
   if (window.turnstile) {
     try { window.turnstile.getResponse = () => token; } catch (_) {}
   }
+
   for (const inp of document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"], input[name*="turnstile"]')) {
     inp.value = token;
     inp.dispatchEvent(new Event('input', {bubbles: true}));
     inp.dispatchEvent(new Event('change', {bubbles: true}));
     applied = true;
   }
-  if (window.__cfTsInfo && typeof window.__cfTsInfo.callback === 'function') {
-    try {
-      window.__cfTsInfo.callback(token);
-      applied = true;
-    } catch (_) {}
+
+  if (window.__cfTsInfo) {
+    safeCall(window.__cfTsInfo.callback);
+    if (Array.isArray(window.__cfTsInfo.widgets)) {
+      for (const w of window.__cfTsInfo.widgets) {
+        if (w) safeCall(w.callback);
+      }
+    }
   }
-  const container = window.__cfTsInfo && window.__cfTsInfo.container;
-  if (container) {
-    for (const k of Object.keys(container)) {
+
+  // جمع كل العناصر المحتملة لحاوية Turnstile بما فيها آباء إطار Cloudflare نفسه
+  const roots = [];
+  if (window.__cfTsInfo && window.__cfTsInfo.container) roots.push(window.__cfTsInfo.container);
+  for (const el of document.querySelectorAll('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], [data-sitekey], .cf-turnstile, [id*="cf-chl-widget"]')) {
+    let cur = el;
+    for (let up = 0; cur && up < 6; up++, cur = cur.parentElement) {
+      if (!roots.includes(cur)) roots.push(cur);
+    }
+  }
+
+  for (const el of roots) {
+    for (const k of Object.keys(el)) {
       if (k.startsWith('__reactProps$') || k.startsWith('__reactFiber$')) {
-        let obj = container[k];
-        for (let depth = 0; obj && depth < 14; depth++) {
+        let obj = el[k];
+        for (let depth = 0; obj && depth < 18; depth++) {
           const props = obj.memoizedProps || obj;
           if (props && typeof props === 'object') {
-            for (const fnName of ['onSuccess', 'onVerify', 'callback']) {
-              if (typeof props[fnName] === 'function') {
-                try { props[fnName](token); applied = true; } catch (_) {}
-              }
+            for (const fnName of ['onSuccess', 'onVerify', 'callback', 'onChange']) {
+              safeCall(props[fnName]);
+            }
+            if (props.options && typeof props.options === 'object') {
+              safeCall(props.options.callback);
             }
           }
           obj = obj.return;
@@ -162,13 +212,15 @@ TURNSTILE_INJECT_JS = r"""(token) => {
       }
     }
   }
-  const host = document.querySelector('.cf-turnstile[data-callback], [data-sitekey][data-callback]');
-  const cbName = host && host.getAttribute('data-callback');
-  if (cbName && typeof window[cbName] === 'function') {
-    window[cbName](token);
-    applied = true;
+
+  for (const host of document.querySelectorAll('[data-callback]')) {
+    const cbName = host.getAttribute('data-callback');
+    if (cbName && typeof window[cbName] === 'function') {
+      safeCall(window[cbName]);
+    }
   }
-  return applied;
+
+  return { applied, callbacks };
 }"""
 
 FIND_TURNSTILE_BOX_JS = r"""() => {
@@ -367,8 +419,17 @@ def extract_turnstile_sitekey(page, captured_sitekey=None):
     return None
 
 
+def reset_turnstile_widgets(page):
+    """يعيد ضبط عنصر Turnstile قبل محاولة حل جديدة إذا انتهت صلاحية التحدي."""
+    for fr in page_frames(page):
+        try:
+            fr.evaluate("() => { if (window.turnstile && typeof window.turnstile.reset === 'function') window.turnstile.reset(); }")
+        except Exception:
+            continue
+
+
 def solve_with_2captcha(page, fallback_url, captured_sitekey=None):
-    """يحل تحدي Turnstile عبر 2Captcha بالبروكسي المطابق للمتصفح."""
+    """يحل تحدي Turnstile عبر 2Captcha بالبروكسي المطابق للمتصفح ويفعل callback في React."""
     if not TWOCAPTCHA_API_KEY:
         print("[TS] تنبيه: ظهر خطأ 600010 ومفتاح TWOCAPTCHA_API_KEY غير مضبوط في GitHub Secrets")
         return False
@@ -407,12 +468,15 @@ def solve_with_2captcha(page, fallback_url, captured_sitekey=None):
         print("[TS] 2Captcha لم يُرجع توكن")
         return False
 
-    print(f"[TS] تم استلام توكن 2Captcha خلال {time.time() - t0:.1f} ثانية، جاري الحقن وتفعيل callback...")
+    total_cbs = 0
     for fr in page_frames(page):
         try:
-            fr.evaluate(TURNSTILE_INJECT_JS, token)
+            info = fr.evaluate(TURNSTILE_INJECT_JS, token)
+            if isinstance(info, dict):
+                total_cbs += int(info.get("callbacks") or 0)
         except Exception:
             continue
+    print(f"[TS] تم استلام توكن 2Captcha خلال {time.time() - t0:.1f} ثانية وحقنه (callbacks={total_cbs})...")
     page.wait_for_timeout(1500)
     return True
 
@@ -486,6 +550,13 @@ def watch_label(settings):
 def event_key_from_url(items_url):
     path = urllib.parse.urlparse(items_url).path
     return path.split("/event/", 1)[1].split("/", 1)[0]
+
+
+def hold_token_from_url(items_url):
+    """يستخرج قيمة hold_token فقط من الرابط حتى لا يتأثر مؤقت الفحص بتغيّر trace_id."""
+    if not items_url:
+        return ""
+    return dict(urllib.parse.parse_qsl(urllib.parse.urlparse(items_url).query)).get("hold_token", "")
 
 
 def decode_items(body: bytes, event_key: str):
@@ -998,7 +1069,7 @@ class Watcher:
             self.page.wait_for_timeout(1000)
 
         click_attempts = 0
-        used_2captcha = False
+        captcha_attempts = 0
         last_action = 0.0
         end = time.time() + timeout
 
@@ -1012,25 +1083,34 @@ class Watcher:
             status = get_turnstile_status(self.page)
             if status == "600010":
                 self.last_600010 = True
-                if not used_2captcha:
-                    last_action = time.time()
-                    if solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey):
-                        used_2captcha = True
+                if TWOCAPTCHA_API_KEY and captcha_attempts < 2:
+                    wait_gap = 1.5 if captcha_attempts == 0 else 8.0
+                    if time.time() - last_action >= wait_gap:
+                        if captcha_attempts > 0:
+                            print("[TS] إعادة ضبط تحدي Turnstile لمحاولة 2Captcha ثانية...")
+                            reset_turnstile_widgets(self.page)
+                            self.page.wait_for_timeout(1000)
+                        solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey)
+                        captcha_attempts += 1
+                        last_action = time.time()
             elif status == "VISIBLE":
-                if FAST_2CAPTCHA and TWOCAPTCHA_API_KEY and not used_2captcha:
-                    if time.time() - last_action >= 1.5:
-                        last_action = time.time()
-                        if solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey):
-                            used_2captcha = True
-                elif time.time() - last_action >= 3.5:
-                    if click_attempts >= 1 and TWOCAPTCHA_API_KEY and not used_2captcha:
-                        last_action = time.time()
-                        if solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey):
-                            used_2captcha = True
-                    else:
+                if TWOCAPTCHA_API_KEY and (FAST_2CAPTCHA or click_attempts >= 1):
+                    if captcha_attempts < 2:
+                        wait_gap = 1.5 if captcha_attempts == 0 else 10.0
+                        if time.time() - last_action >= wait_gap:
+                            if captcha_attempts > 0:
+                                print("[TS] انتهت صلاحية التوكن السابق أو لم يكتمل — إعادة المحاولة عبر 2Captcha...")
+                                reset_turnstile_widgets(self.page)
+                                self.page.wait_for_timeout(1000)
+                            solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey)
+                            captcha_attempts += 1
+                            last_action = time.time()
+                elif not TWOCAPTCHA_API_KEY or not FAST_2CAPTCHA:
+                    max_clicks = 4 if not TWOCAPTCHA_API_KEY else 1
+                    if click_attempts < max_clicks and time.time() - last_action >= 3.5:
                         click_attempts += 1
-                        last_action = time.time()
                         click_turnstile_checkbox(self.page, attempt=click_attempts)
+                        last_action = time.time()
 
             self.page.wait_for_timeout(600)
         save_static_cache()
@@ -1197,14 +1277,14 @@ def main():
                     fail_notified = False
                     next_refresh = time.time() + refresh_every()
 
-                url_before = w.items_url
+                token_before = hold_token_from_url(w.items_url)
                 try:
                     status, items = w.fetch_items()
                 except Exception as e:
                     print("خطأ في الجلب:", e)
                     status, items = -1, None
                 if items is None:
-                    if w.items_url and w.items_url != url_before:
+                    if w.items_url and hold_token_from_url(w.items_url) != token_before:
                         print("الصفحة تجددت بنفسها — نكمل بالتوكن الجديد")
                         continue
                     if status in (401, 403):
@@ -1264,13 +1344,13 @@ def main():
                     tg_photo(shot, text) if shot else tg_text(text)
 
                 wait_until = time.time() + current_interval(s) * random.uniform(0.85, 1.15)
-                token_before = w.items_url
+                token_before = hold_token_from_url(w.items_url)
                 while time.time() < wait_until:
                     try:
                         w.page.wait_for_timeout(1000)
                     except Exception:
                         time.sleep(1)
-                    if w.items_url != token_before:
+                    if hold_token_from_url(w.items_url) != token_before:
                         break
         except Exception as e:
             tg_text(f"⚠️ seat-watch توقف بخطأ: {e}")
