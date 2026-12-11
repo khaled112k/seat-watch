@@ -7,7 +7,7 @@ seat-watch — مراقبة مقاعد ويبوك عن طريق بيانات sea
   3) يفك الرد: XOR مع اسم الحدث ثم gzip، فيطلع JSON.
   4) يجمع availableCount لكل مربع (section).
   5) إذا مربع مراقَب كان صفر وصار فيه تذاكر يرسل تنبيه تيليجرام.
-  6) يجدد الصفحة كل ~9 دقائق (لأن hold_token مؤقت 10 دقائق).
+  6) يجدد الصفحة تلقائياً عند انتهاء hold_token.
 
 الإعدادات كلها في settings.txt
 الأسرار (GitHub Secrets أو متغيرات بيئة):
@@ -125,6 +125,9 @@ TURNSTILE_SITEKEY_JS = r"""() => {
 
 TURNSTILE_INJECT_JS = r"""(token) => {
   let applied = false;
+  if (window.turnstile) {
+    try { window.turnstile.getResponse = () => token; } catch (_) {}
+  }
   for (const inp of document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"], input[name*="turnstile"]')) {
     inp.value = token;
     inp.dispatchEvent(new Event('input', {bubbles: true}));
@@ -142,7 +145,7 @@ TURNSTILE_INJECT_JS = r"""(token) => {
     for (const k of Object.keys(container)) {
       if (k.startsWith('__reactProps$') || k.startsWith('__reactFiber$')) {
         let obj = container[k];
-        for (let depth = 0; obj && depth < 12; depth++) {
+        for (let depth = 0; obj && depth < 14; depth++) {
           const props = obj.memoizedProps || obj;
           if (props && typeof props === 'object') {
             for (const fnName of ['onSuccess', 'onVerify', 'callback']) {
@@ -225,7 +228,7 @@ PROXY_CFG = build_proxy()
 
 
 def proxy_for_2captcha():
-    """يحوّل إعداد البروكسي لصيغة 2Captcha ليتطابق عنوان الـ IP مع المتصفح."""
+    """يحوّل إعداد البروكسي لصيغة 2Captcha عند الحاجة فقط (وضع الاحتياط)."""
     if not PROXY_CFG or not PROXY_CFG.get("server"):
         return None
     u = urlparse(PROXY_CFG["server"])
@@ -283,14 +286,14 @@ def is_404_page(page):
 
 
 def human_click_at(page, x, y):
-    """يحرك الفأرة بشكل طبيعي ثم يضغط على الإحداثيات المطلوبة."""
+    """يحرك الفأرة بسرعة وطبيعية ثم يضغط على الإحداثيات المطلوبة."""
     try:
-        page.mouse.move(x - random.uniform(35, 75), y + random.uniform(-20, 20), steps=random.randint(10, 18))
-        page.wait_for_timeout(random.randint(100, 190))
-        page.mouse.move(x, y, steps=random.randint(6, 12))
-        page.wait_for_timeout(random.randint(80, 150))
+        page.mouse.move(x - random.uniform(25, 55), y + random.uniform(-15, 15), steps=random.randint(6, 10))
+        page.wait_for_timeout(random.randint(60, 110))
+        page.mouse.move(x, y, steps=random.randint(4, 8))
+        page.wait_for_timeout(random.randint(50, 90))
         page.mouse.down()
-        page.wait_for_timeout(random.randint(60, 120))
+        page.wait_for_timeout(random.randint(40, 80))
         page.mouse.up()
         return True
     except Exception:
@@ -299,7 +302,7 @@ def human_click_at(page, x, y):
 
 def click_turnstile_checkbox(page, attempt=1):
     """يضغط على مربع التحقق 'Verify you are human'."""
-    x_offset = 26.0 + ((attempt - 1) % 3) * 5.0
+    x_offset = 28.0 + ((attempt - 1) % 3) * 4.0
 
     for fr in page_frames(page):
         u = (fr.url or "").lower()
@@ -311,7 +314,7 @@ def click_turnstile_checkbox(page, attempt=1):
                     cx = bb["x"] + x_offset
                     cy = bb["y"] + (bb["height"] * 0.5)
                     if human_click_at(page, cx, cy):
-                        print(f"[TS] محاولة {attempt}: نقر عبر frame_element عند ({int(cx)}, {int(cy)})")
+                        print(f"[TS] نقرة سريعة عبر frame_element عند ({int(cx)}, {int(cy)})")
                         return True
             except Exception:
                 pass
@@ -322,7 +325,7 @@ def click_turnstile_checkbox(page, attempt=1):
             cx = box["x"] + x_offset
             cy = box["y"] + (box["height"] * 0.5)
             if human_click_at(page, cx, cy):
-                print(f"[TS] محاولة {attempt}: نقر عبر ({box.get('source')}) عند ({int(cx)}, {int(cy)})")
+                print(f"[TS] نقرة سريعة عبر ({box.get('source')}) عند ({int(cx)}, {int(cy)})")
                 return True
     except Exception as e:
         print("[TS] خطأ في تحديد إحداثيات الصندوق:", e)
@@ -332,8 +335,8 @@ def click_turnstile_checkbox(page, attempt=1):
         if "challenges.cloudflare.com" in u or "turnstile" in u:
             try:
                 cb = fr.locator('input[type="checkbox"], .cb-i, label, body').first
-                cb.click(position={"x": int(x_offset), "y": 32}, timeout=2000, force=True)
-                print(f"[TS] محاولة {attempt}: نقر داخل إطار Cloudflare مباشرة")
+                cb.click(position={"x": int(x_offset), "y": 32}, timeout=1500, force=True)
+                print("[TS] نقرة سريعة داخل إطار Cloudflare مباشرة")
                 return True
             except Exception:
                 continue
@@ -361,8 +364,8 @@ def extract_turnstile_sitekey(page, captured_sitekey=None):
     return None
 
 
-def solve_with_2captcha(page, fallback_url, captured_sitekey=None):
-    """يحل تحدي Turnstile عبر 2Captcha ويحقن التوكن عند ظهور خطأ 600010."""
+def solve_with_2captcha(page, fallback_url, captured_sitekey=None, use_proxy=False):
+    """يحل تحدي Turnstile عبر 2Captcha بسرعة (بدون بروكسي أولاً لتوفير الوقت والبيانات)."""
     if not TWOCAPTCHA_API_KEY:
         print("[TS] تنبيه: ظهر خطأ 600010 ومفتاح TWOCAPTCHA_API_KEY غير مضبوط في GitHub Secrets")
         return False
@@ -378,35 +381,37 @@ def solve_with_2captcha(page, fallback_url, captured_sitekey=None):
         sitekey = extract_turnstile_sitekey(page, captured_sitekey)
         if sitekey:
             break
-        page.wait_for_timeout(800)
+        page.wait_for_timeout(400)
 
     if not sitekey:
         print("[TS] تعذر استخراج sitekey لـ 2Captcha")
         return False
 
-    print(f"[TS] إرسال التحدي إلى 2Captcha (sitekey={sitekey[:12]}...)...")
+    mode_label = "مع بروكسي" if use_proxy else "مباشر سريع"
+    t0 = time.time()
+    print(f"[TS] إرسال التحدي إلى 2Captcha ({mode_label} | sitekey={sitekey[:12]}...)...")
     try:
         kwargs = {"sitekey": sitekey, "url": page.url or fallback_url}
-        px = proxy_for_2captcha()
-        if px:
-            kwargs["proxy"] = px
+        if use_proxy:
+            px = proxy_for_2captcha()
+            if px:
+                kwargs["proxy"] = px
         res = TwoCaptcha(TWOCAPTCHA_API_KEY).turnstile(**kwargs)
         token = (res or {}).get("code")
     except Exception as e:
-        print("[TS] فشل 2Captcha:", e)
+        print(f"[TS] فشل 2Captcha ({mode_label}):", e)
         return False
 
     if not token:
         print("[TS] 2Captcha لم يُرجع توكن")
         return False
 
-    print("[TS] تم استلام توكن 2Captcha، جاري الحقن وتفعيل callback...")
+    print(f"[TS] تم استلام توكن 2Captcha خلال {time.time() - t0:.1f} ثانية، جاري الحقن وتفعيل callback...")
     for fr in page_frames(page):
         try:
             fr.evaluate(TURNSTILE_INJECT_JS, token)
         except Exception:
             continue
-    page.wait_for_timeout(3000)
     return True
 
 
@@ -681,10 +686,16 @@ BLOCK_TYPES = {"image", "media", "font"}
 BLOCK_DOMAINS = ("google-analytics.com", "googletagmanager.com", "doubleclick.net", "facebook.net",
                  "facebook.com", "tiktok.com", "snapchat.com", "sc-static.net", "hotjar.com", "hotjar.io",
                  "clarity.ms", "crazyegg.com", "amplitude.com", "adform.net", "ads-twitter.com",
-                 "analytics.twitter.com", "t.co", "app-us1.com", "cloudflareinsights.com")
-# ملفات ثابتة تتحمّل بدون بروكسي (ما تحتاج IP سكني)
-PROXY_BYPASS = ("wbk-assets.webook.com,wbk-assets-backup.s3.eu-west-1.amazonaws.com,r2.webook.com,"
-                "www.gstatic.com,chart.seatcloud.com,use.fontawesome.com")
+                 "analytics.twitter.com", "t.co", "app-us1.com", "cloudflareinsights.com",
+                 "sentry.io", "segment.io", "segment.com", "intercom.io", "mixpanel.com")
+
+# استثناء الملفات الثابتة وبيانات المقاعد الدورية (api.seatcloud.com) من البروكسي لتوفير ~85%-95% من الاستهلاك
+BYPASS_SEATCLOUD = os.environ.get("BYPASS_SEATCLOUD", "1").strip() != "0"
+_BASE_BYPASS = (
+    "wbk-assets.webook.com,wbk-assets-backup.s3.eu-west-1.amazonaws.com,r2.webook.com,"
+    "www.gstatic.com,chart.seatcloud.com,use.fontawesome.com,fonts.googleapis.com,fonts.gstatic.com"
+)
+PROXY_BYPASS = _BASE_BYPASS + (",api.seatcloud.com" if BYPASS_SEATCLOUD else "")
 
 
 def should_block(url, resource_type):
@@ -696,12 +707,13 @@ def should_block(url, resource_type):
     return any(host == d or host.endswith("." + d) for d in BLOCK_DOMAINS)
 
 
-MAP_CACHE = {}
+STATIC_CACHE = {}  # path -> (headers, body) لخريطة الملعب وملفات Next.js الثابتة
+MAX_CACHE_ENTRIES = 160
 
 # ── قياس استهلاك البروكسي: كم KB مر من البروكسي ومن أي موقع ──
 PROXY_STATS = {}          # host -> [bytes, requests]
 PROXY_T0 = time.time()
-FROM_CACHE = set()        # طلبات رجعت من الكاش (ما مرت على الشبكة)
+FROM_CACHE = {}           # url -> count (طلبات رجعت من الكاش وما مرت على الشبكة)
 _last_proxy_report = [time.time()]
 
 
@@ -714,8 +726,10 @@ def count_proxy(req):
     try:
         if not PROXY_CFG:
             return
-        if req.url in FROM_CACHE:
-            FROM_CACHE.discard(req.url)
+        if FROM_CACHE.get(req.url, 0) > 0:
+            FROM_CACHE[req.url] -= 1
+            if FROM_CACHE[req.url] <= 0:
+                FROM_CACHE.pop(req.url, None)
             return
         host = urllib.parse.urlparse(req.url).hostname or ""
         if not host or _bypassed(host):
@@ -739,38 +753,44 @@ def proxy_report(force=False, every=900):
     hrs = max((time.time() - PROXY_T0) / 3600, 1e-6)
     top = sorted(PROXY_STATS.items(), key=lambda kv: -kv[1][0])[:8]
     parts = "، ".join(f"{h}: {v[0] // 1024} KB/{v[1]} طلب" for h, v in top)
-    print(f"[استهلاك البروكسي] {total / 1048576:.1f} MB خلال {hrs * 60:.0f} دقيقة "
-          f"(≈ {total / 1048576 / hrs:.1f} MB/ساعة) — {parts}")
+    print(f"[استهلاك البروكسي] {total / 1048576:.2f} MB خلال {hrs * 60:.0f} دقيقة "
+          f"(≈ {total / 1048576 / hrs:.2f} MB/ساعة) — {parts}")
 
 
-def is_map_data(url):
-    """طلب شكل خريطة الملعب (ثابت ما يتغير) — نحمّله مرة وحدة بس."""
+def is_cacheable_static(url):
+    """خريطة الملعب وملفات Next.js الثابتة (/_next/static/) تتحمّل مرة وحدة وتنحفظ بالذاكرة."""
     u = urllib.parse.urlparse(url)
-    return u.hostname == "api.seatcloud.com" and "/map/" in u.path and u.path.endswith("/data")
+    if u.hostname == "api.seatcloud.com" and "/map/" in u.path and u.path.endswith("/data"):
+        return True
+    if u.hostname and u.hostname.endswith("webook.com") and u.path.startswith("/_next/static/"):
+        return True
+    return False
 
 
 def block_heavy(route):
-    """يمنع الصور والفيديو والخطوط وأكواد التتبع، ويحفظ خريطة الملعب أول مرة بس، عشان نوفر بيانات البروكسي."""
+    """يمنع الصور والفيديو والخطوط وأكواد التتبع، ويخزن ملفات الموقع الثابتة وخريطة الملعب في الذاكرة."""
     try:
         req = route.request
         if should_block(req.url, req.resource_type):
             route.abort()
             return
-        if req.method == "GET" and is_map_data(req.url):
-            key = urllib.parse.urlparse(req.url).path
-            cached = MAP_CACHE.get(key)
+        if req.method == "GET" and is_cacheable_static(req.url):
+            u = urllib.parse.urlparse(req.url)
+            key = f"{u.hostname}{u.path}"
+            cached = STATIC_CACHE.get(key)
             if cached is None:
                 resp = route.fetch()
                 body = resp.body()
                 headers = {k: v for k, v in resp.headers.items()
                            if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")}
-                if resp.status == 200 and body:
-                    MAP_CACHE[key] = (headers, body)
-                    print(f"حفظنا خريطة الملعب ({len(body) // 1024} KB) — التجديدات الجاية بدون تحميلها")
+                if resp.status == 200 and body and len(STATIC_CACHE) < MAX_CACHE_ENTRIES:
+                    STATIC_CACHE[key] = (headers, body)
+                    if "/map/" in u.path:
+                        print(f"حفظنا خريطة الملعب ({len(body) // 1024} KB) — التجديدات الجاية بدون تحميلها")
                 route.fulfill(status=resp.status, headers=headers, body=body)
             else:
                 headers, body = cached
-                FROM_CACHE.add(req.url)
+                FROM_CACHE[req.url] = FROM_CACHE.get(req.url, 0) + 1
                 route.fulfill(status=200, headers=headers, body=body)
             return
         route.continue_()
@@ -848,31 +868,31 @@ class Watcher:
     def _navigate_and_recover_404(self):
         target = self.s["url"]
         self.page.goto(target, wait_until="domcontentloaded", timeout=90_000)
-        self.page.wait_for_timeout(2000)
+        self.page.wait_for_timeout(1200)
 
         if is_404_page(self.page) and "/book" in target:
             match_url = target.rsplit("/book", 1)[0]
             print("ظهر 404 على رابط الحجز المباشر — نفتح صفحة المباراة الرئيسية:", match_url)
             self.page.goto(match_url, wait_until="domcontentloaded", timeout=90_000)
-            self.page.wait_for_timeout(2000)
+            self.page.wait_for_timeout(1200)
             self.close_cookies()
             for label in ("احجز الآن", "احجز التذاكر", "Book now", "Book tickets", "Get tickets"):
                 try:
                     btn = self.page.get_by_role("button", name=label, exact=False).first
                     if btn.is_visible(timeout=500):
                         btn.click(timeout=3000)
-                        self.page.wait_for_timeout(2000)
+                        self.page.wait_for_timeout(1200)
                         return
                     lnk = self.page.get_by_role("link", name=label, exact=False).first
                     if lnk.is_visible(timeout=500):
                         lnk.click(timeout=3000)
-                        self.page.wait_for_timeout(2000)
+                        self.page.wait_for_timeout(1200)
                         return
                 except Exception:
                     continue
 
-    def open(self, timeout=120):
-        """يفتح صفحة الحجز، يضغط على مربع التحقق، ويستخدم 2Captcha تلقائياً عند ظهور 600010."""
+    def open(self, timeout=90):
+        """يفتح صفحة الحجز، يحل الكابتشا بأسرع وقت، ويمنع النقر بعد حقن التوكن."""
         self.items_url, self.first_body = None, None
         self.items_urls = {}
         self.last_600010 = False
@@ -880,35 +900,49 @@ class Watcher:
         self.close_cookies()
         dismiss_cookies_fast(self.page)
 
-        self.page.wait_for_timeout(3500)
+        # انتظار قصير (1.5 ثانية) ليرسم مربع Turnstile نفسه
+        self.page.wait_for_timeout(1500)
 
-        click_attempts = 0
-        used_2captcha = False
-        last_action = 0.0
+        clicked_once = False
+        token_injected_at = 0.0
+        solve_tries = 0
         end = time.time() + timeout
 
         while time.time() < end:
             if self.items_url:
-                self.page.wait_for_timeout(3000)  # ننتظر شوي لو الصفحة ترسل طلبات مقاعد ثانية
+                self.page.wait_for_timeout(2500)  # ننتظر شوي لو الصفحة ترسل طلبات مقاعد ثانية
                 self.loaded_at = time.time()
                 return True
 
             status = get_turnstile_status(self.page)
+
+            # إذا تم حقن التوكن: نمنع أي نقر إضافي حتى لا يفسد التوكن، وننتظر استجابة الموقع
+            if token_injected_at > 0:
+                if time.time() - token_injected_at >= 18.0 and solve_tries < 2 and TWOCAPTCHA_API_KEY:
+                    # احتياط نادر: لو مر 18 ثانية بدون استجابة، نعيد الحل مع البروكسي
+                    solve_tries += 1
+                    if solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey, use_proxy=True):
+                        token_injected_at = time.time()
+                self.page.wait_for_timeout(800)
+                continue
+
             if status == "600010":
                 self.last_600010 = True
-                if not used_2captcha:
-                    used_2captcha = True
-                    solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey)
-            elif status == "VISIBLE" and (time.time() - last_action >= 5.0):
-                if click_attempts >= 2 and TWOCAPTCHA_API_KEY and not used_2captcha:
-                    used_2captcha = True
-                    solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey)
-                else:
-                    click_attempts += 1
-                    last_action = time.time()
-                    click_turnstile_checkbox(self.page, attempt=click_attempts)
+                if TWOCAPTCHA_API_KEY and solve_tries == 0:
+                    solve_tries += 1
+                    if solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey, use_proxy=False):
+                        token_injected_at = time.time()
+            elif status == "VISIBLE":
+                if not clicked_once:
+                    clicked_once = True
+                    click_turnstile_checkbox(self.page, attempt=1)
+                    self.page.wait_for_timeout(2500)
+                elif TWOCAPTCHA_API_KEY and solve_tries == 0:
+                    solve_tries += 1
+                    if solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey, use_proxy=False):
+                        token_injected_at = time.time()
 
-            self.page.wait_for_timeout(1000)
+            self.page.wait_for_timeout(800)
         return False
 
     def close_cookies(self):
@@ -930,7 +964,7 @@ class Watcher:
         return None
 
     def fetch_items(self):
-        """يجيب المقاعد من كل طلبات items اللي سوتها الصفحة (أحياناً ترسل أكثر من طلب، منها طلب فاضي) ويدمجها."""
+        """يجيب المقاعد من كل طلبات items اللي سوتها الصفحة ويدمجها."""
         merged, seen = [], set()
         fr = self.chart_frame()
         for base in list(self.items_urls.values()):
@@ -974,11 +1008,9 @@ def stop_time(s):
 
 def in_window(s, now=None):
     now = now or datetime.now(RIYADH)
-    # قبل بداية المباراة بساعة (أو حسب الإعداد) توقف المراقبة نهائياً
     st = stop_time(s)
     if st and now >= st:
         return False
-    # بعد آخر يوم للمراقبة (يوم المباراة) يوقف البوت وما يعيد تشغيل نفسه
     if s.get("last_day") and now.date().isoformat() > s["last_day"]:
         return False
     return s["start_hour"] <= now.hour < s["end_hour"]
@@ -1013,7 +1045,6 @@ def main():
     headless = os.environ.get("HEADLESS", "1") != "0"
     run_minutes = float(os.environ.get("RUN_MINUTES", "0"))
     stop_at = time.time() + run_minutes * 60 if run_minutes else float("inf")
-    # الصفحة تتجدد بنفسها لما يخلص المؤقت ويلتقط البوت التوكن الجديد تلقائياً — تجديدنا احتياط بس
     refresh_every = lambda: random.uniform(25 * 60, 30 * 60)
 
     if not in_window(s):
@@ -1024,7 +1055,7 @@ def main():
     state["initialized"] = False  # أول قراءة في كل دورة بدون تنبيه
     print(f"مراقبة: {watch_label(s)}")
     if PROXY_CFG:
-        print(f"البروكسي: {PROXY_CFG['server']}")
+        print(f"البروكسي: {PROXY_CFG['server']} (تجاوز seatcloud: {'نعم' if BYPASS_SEATCLOUD else 'لا'})")
     print(f"2Captcha: {'مفعّل' if TWOCAPTCHA_API_KEY else 'غير مضبوط'}")
 
     with sync_playwright() as pw:
@@ -1049,7 +1080,6 @@ def main():
                         shot = w.screenshot()
                         extra = " (Cloudflare أعطى 600010 — أضف بروكسي سكني PROXY_SERVER أو TWOCAPTCHA_API_KEY)" if w.last_600010 else ""
                         msg = f"⚠️ seat-watch: ما تحمّلت خريطة المقاعد (محاولة {fails}){extra}."
-                        # ما نرسل إلا إذا استمرت المشكلة 10 دقائق، وبعدها كل 10 محاولات
                         if time.time() - fail_since >= 600 and (not fail_notified or fails % 10 == 0):
                             tg_photo(shot, msg) if shot else tg_text(msg)
                             fail_notified = True
@@ -1070,12 +1100,10 @@ def main():
                     status, items = -1, None
                 if items is None:
                     if w.items_url and w.items_url != url_before:
-                        # الصفحة تجددت بنفسها وجابت توكن جديد — نكمل على طول
                         print("الصفحة تجددت بنفسها — نكمل بالتوكن الجديد")
                         continue
                     fetch_fails += 1
                     if fetch_fails < 2:
-                        # ننتظر ثانيتين بس: يمكن الصفحة في نص تجديدها
                         try:
                             w.page.wait_for_timeout(2000)
                         except Exception:
@@ -1088,7 +1116,6 @@ def main():
                 fetch_fails = 0
 
                 counts = count_by_section(items)
-                # فلتر الخلل: إذا نزل مجموع المتاح فجأة أكثر من النص نتجاهل القراءة (لين 3 مرات ورا بعض)
                 total = sum(counts.values())
                 last_total = state.get("last_total", 0)
                 if last_total and total < last_total * 0.5 and glitch < 2:
@@ -1098,7 +1125,6 @@ def main():
                     continue
                 glitch = 0
                 state["last_total"] = total
-                # إذا البوت يشوف 0 تذاكر في الملعب كله 30 دقيقة، غالباً الجلسة فيها مشكلة — ننبهك (مرة كل 6 ساعات)
                 if total == 0:
                     zero_all_since = zero_all_since or time.time()
                     if time.time() - zero_all_since >= 1800 and time.time() - zero_warned_at >= 6 * 3600:
@@ -1124,8 +1150,6 @@ def main():
                     shot = w.screenshot() if s["photo"] else None
                     tg_photo(shot, text) if shot else tg_text(text)
 
-                # ننتظر للفحص الجاي بطريقة تخلي الصفحة تتجدد بنفسها بدون ما تعلق،
-                # وإذا جابت توكن جديد نفحص على طول
                 wait_until = time.time() + current_interval(s) * random.uniform(0.85, 1.15)
                 token_before = w.items_url
                 while time.time() < wait_until:
@@ -1143,7 +1167,6 @@ def main():
             save_state(state)
             if w:
                 w.close()
-        # انتهى وقت المراقبة (قبل المباراة بساعة) — رسالة وحدة بس
         st = stop_time(s)
         if st and datetime.now(RIYADH) >= st and not state.get("ended_notified"):
             tg_text(f"🏁 انتهت مراقبة {s['name']} — باقي ساعة على بداية المباراة.")
