@@ -44,9 +44,12 @@ VISIBLE_CHALLENGE_RE = re.compile(
     re.I,
 )
 
-# اعتراض شامل لكائن window.turnstile (عبر defineProperty + مراقب مستمر) لالتقاط callback مهما أعاد Cloudflare تعريفه
-TURNSTILE_HOOK_JS = r"""() => {
+# كود يعمل داخل البيئة الرئيسية للصفحة (Main World) لاعتراض window.turnstile.render وتخزين callback
+MAIN_WORLD_HOOK_SRC = r"""(function() {
+  if (window.__cfTsHookInstalled) return;
+  window.__cfTsHookInstalled = true;
   window.__cfTsInfo = window.__cfTsInfo || { widgets: [] };
+
   function resolveEl(container) {
     try {
       if (typeof container === 'string') return document.querySelector(container);
@@ -54,11 +57,13 @@ TURNSTILE_HOOK_JS = r"""() => {
     } catch (_) {}
     return null;
   }
+
   function resolveCb(cb) {
     if (typeof cb === 'function') return cb;
     if (typeof cb === 'string' && typeof window[cb] === 'function') return window[cb];
     return null;
   }
+
   function wrapTurnstile(ts) {
     if (!ts || typeof ts.render !== 'function' || ts.__hooked) return ts;
     ts.__hooked = true;
@@ -86,7 +91,11 @@ TURNSTILE_HOOK_JS = r"""() => {
     };
     return ts;
   }
-  let _ts = window.turnstile ? wrapTurnstile(window.turnstile) : undefined;
+
+  if (window.turnstile) {
+    wrapTurnstile(window.turnstile);
+  }
+  let _ts = window.turnstile;
   try {
     Object.defineProperty(window, 'turnstile', {
       configurable: true,
@@ -95,14 +104,37 @@ TURNSTILE_HOOK_JS = r"""() => {
       set(val) { _ts = wrapTurnstile(val); }
     });
   } catch (_) {}
+
   let checks = 0;
   const iv = setInterval(() => {
     if (window.turnstile && !window.turnstile.__hooked) {
-      window.turnstile = wrapTurnstile(window.turnstile);
+      wrapTurnstile(window.turnstile);
     }
-    if (++checks > 3000) clearInterval(iv);
-  }, 20);
-}"""
+    if (++checks > 4000) clearInterval(iv);
+  }, 15);
+})();"""
+
+# يحقن كود الاعتراض داخل Main World عبر وسم <script> لتجاوز عزل Patchright Isolated World
+TURNSTILE_HOOK_JS = (
+    "() => {\n"
+    f"  const code = {json.dumps(MAIN_WORLD_HOOK_SRC)};\n"
+    "  function inject() {\n"
+    "    const root = document.head || document.documentElement;\n"
+    "    if (!root) return false;\n"
+    "    const s = document.createElement('script');\n"
+    "    s.textContent = code;\n"
+    "    root.appendChild(s);\n"
+    "    s.remove();\n"
+    "    return true;\n"
+    "  }\n"
+    "  if (!inject()) {\n"
+    "    const obs = new MutationObserver(() => {\n"
+    "      if (inject()) obs.disconnect();\n"
+    "    });\n"
+    "    obs.observe(document, { childList: true, subtree: true });\n"
+    "  }\n"
+    "}"
+)
 
 # إغلاق شريط الكوكيز فقط (بدون كلمة close/إغلاق حتى لا يضغط زر X الخاص بنافذة الحجز)
 COOKIE_DISMISS_JS = r"""() => {
@@ -123,6 +155,22 @@ COOKIE_DISMISS_JS = r"""() => {
 }"""
 
 TURNSTILE_SITEKEY_JS = r"""() => {
+  try {
+    const root = document.head || document.documentElement;
+    if (root) {
+      const s = document.createElement('script');
+      s.textContent = `(() => {
+        const k = (window.__cfTsInfo && window.__cfTsInfo.sitekey) || '';
+        if (k) document.documentElement.setAttribute('data-cf-ts-sk', k);
+      })();`;
+      root.appendChild(s);
+      s.remove();
+      const mwSk = document.documentElement.getAttribute('data-cf-ts-sk');
+      document.documentElement.removeAttribute('data-cf-ts-sk');
+      if (mwSk) return mwSk;
+    }
+  } catch (_) {}
+
   if (window.__cfTsInfo && window.__cfTsInfo.sitekey) {
     return window.__cfTsInfo.sitekey;
   }
@@ -149,10 +197,12 @@ TURNSTILE_SITEKEY_JS = r"""() => {
   return null;
 }"""
 
-TURNSTILE_INJECT_JS = r"""(token) => {
+# حقن التوكن داخل Main World + مسح شامل لشجرة مكونات React في Next.js (#__next) لتشغيل callback
+MAIN_WORLD_INJECT_BODY = r"""(function(token) {
   let applied = false;
   let callbacks = 0;
   const calledFns = new Set();
+
   function safeCall(fn) {
     if (typeof fn !== 'function' || calledFns.has(fn)) return;
     calledFns.add(fn);
@@ -183,34 +233,92 @@ TURNSTILE_INJECT_JS = r"""(token) => {
     }
   }
 
-  // جمع كل العناصر المحتملة لحاوية Turnstile بما فيها آباء إطار Cloudflare نفسه
+  function isTurnstileProps(props, fiberType) {
+    if (!props || typeof props !== 'object') return false;
+    if (props.siteKey || props.sitekey) return true;
+    if (props.options && typeof props.options === 'object' && (props.options.sitekey || props.options.siteKey)) return true;
+    const tName = (fiberType && (fiberType.displayName || fiberType.name)) || '';
+    if (/turnstile|captcha|challenge/i.test(String(tName))) return true;
+    for (const k of Object.keys(props)) {
+      if (/turnstile|captcha/i.test(k) && typeof props[k] === 'function') return true;
+    }
+    return false;
+  }
+
+  function triggerFromProps(props) {
+    if (!props || typeof props !== 'object') return;
+    for (const fnName of ['onSuccess', 'onVerify', 'callback', 'onChange', 'onToken', 'onCaptchaSuccess', 'onTurnstileSuccess']) {
+      safeCall(props[fnName]);
+    }
+    for (const k of Object.keys(props)) {
+      if (/turnstile|captcha/i.test(k) && typeof props[k] === 'function') {
+        safeCall(props[k]);
+      }
+    }
+    if (props.options && typeof props.options === 'object') {
+      safeCall(props.options.callback);
+    }
+  }
+
+  // 1) فحص العناصر القريبة من حاوية Turnstile أو إطار Cloudflare
   const roots = [];
   if (window.__cfTsInfo && window.__cfTsInfo.container) roots.push(window.__cfTsInfo.container);
   for (const el of document.querySelectorAll('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], [data-sitekey], .cf-turnstile, [id*="cf-chl-widget"]')) {
     let cur = el;
-    for (let up = 0; cur && up < 6; up++, cur = cur.parentElement) {
+    for (let up = 0; cur && up < 8; up++, cur = cur.parentElement) {
       if (!roots.includes(cur)) roots.push(cur);
     }
   }
-
   for (const el of roots) {
     for (const k of Object.keys(el)) {
-      if (k.startsWith('__reactProps$') || k.startsWith('__reactFiber$')) {
+      if (k.startsWith('__reactProps$') || k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')) {
         let obj = el[k];
-        for (let depth = 0; obj && depth < 18; depth++) {
-          const props = obj.memoizedProps || obj;
-          if (props && typeof props === 'object') {
-            for (const fnName of ['onSuccess', 'onVerify', 'callback', 'onChange']) {
-              safeCall(props[fnName]);
-            }
-            if (props.options && typeof props.options === 'object') {
-              safeCall(props.options.callback);
-            }
-          }
+        for (let depth = 0; obj && depth < 20; depth++) {
+          const props = obj.memoizedProps || obj.pendingProps || obj;
+          triggerFromProps(props);
           obj = obj.return;
         }
       }
     }
+  }
+
+  // 2) مسح شامل لشجرة ألياف React (#__next وجميع العناصر) للوصول لمكون Turnstile حتى لو كان داخل Shadow DOM مغلق
+  const visited = new Set();
+  const stack = [];
+  const nextRoot = document.getElementById('__next') || document.body || document.documentElement;
+  if (nextRoot) {
+    for (const k of Object.keys(nextRoot)) {
+      if (k.startsWith('__reactContainer$') || k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')) {
+        const val = nextRoot[k];
+        if (val && typeof val === 'object') {
+          stack.push(val.current || val);
+        }
+      }
+    }
+  }
+  for (const el of document.querySelectorAll('div, section, form, main')) {
+    for (const k of Object.keys(el)) {
+      if (k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')) {
+        if (el[k]) stack.push(el[k]);
+      }
+    }
+  }
+
+  let steps = 0;
+  while (stack.length > 0 && steps < 25000) {
+    const fiber = stack.pop();
+    if (!fiber || typeof fiber !== 'object' || visited.has(fiber)) continue;
+    visited.add(fiber);
+    steps++;
+
+    for (const props of [fiber.memoizedProps, fiber.pendingProps]) {
+      if (isTurnstileProps(props, fiber.type)) {
+        triggerFromProps(props);
+      }
+    }
+
+    if (fiber.child) stack.push(fiber.child);
+    if (fiber.sibling) stack.push(fiber.sibling);
   }
 
   for (const host of document.querySelectorAll('[data-callback]')) {
@@ -221,7 +329,29 @@ TURNSTILE_INJECT_JS = r"""(token) => {
   }
 
   return { applied, callbacks };
-}"""
+})"""
+
+TURNSTILE_INJECT_JS = (
+    "(token) => {\n"
+    f"  const runner = {MAIN_WORLD_INJECT_BODY};\n"
+    "  try {\n"
+    "    const root = document.head || document.documentElement;\n"
+    "    if (root) {\n"
+    "      const s = document.createElement('script');\n"
+    "      s.textContent = `(() => {\n"
+    "        const res = (${runner.toString()})(${JSON.stringify(token)});\n"
+    "        document.documentElement.setAttribute('data-cf-ts-res', JSON.stringify(res));\n"
+    "      })();`;\n"
+    "      root.appendChild(s);\n"
+    "      s.remove();\n"
+    "      const raw = document.documentElement.getAttribute('data-cf-ts-res');\n"
+    "      document.documentElement.removeAttribute('data-cf-ts-res');\n"
+    "      if (raw) return JSON.parse(raw);\n"
+    "    }\n"
+    "  } catch (_) {}\n"
+    "  return runner(token);\n"
+    "}"
+)
 
 FIND_TURNSTILE_BOX_JS = r"""() => {
   const c = window.__cfTsInfo && window.__cfTsInfo.container;
@@ -420,25 +550,38 @@ def extract_turnstile_sitekey(page, captured_sitekey=None):
 
 
 def reset_turnstile_widgets(page):
-    """يعيد ضبط عنصر Turnstile قبل محاولة حل جديدة إذا انتهت صلاحية التحدي."""
+    """يعيد ضبط عنصر Turnstile داخل Main World قبل محاولة حل جديدة إذا انتهت صلاحية التحدي."""
     for fr in page_frames(page):
         try:
-            fr.evaluate("() => { if (window.turnstile && typeof window.turnstile.reset === 'function') window.turnstile.reset(); }")
+            fr.evaluate("""() => {
+              try {
+                const root = document.head || document.documentElement;
+                if (root) {
+                  const s = document.createElement('script');
+                  s.textContent = 'if (window.turnstile && typeof window.turnstile.reset === "function") window.turnstile.reset();';
+                  root.appendChild(s);
+                  s.remove();
+                }
+              } catch (_) {}
+              if (window.turnstile && typeof window.turnstile.reset === 'function') window.turnstile.reset();
+            }""")
         except Exception:
             continue
 
 
 def solve_with_2captcha(page, fallback_url, captured_sitekey=None):
-    """يحل تحدي Turnstile عبر 2Captcha بالبروكسي المطابق للمتصفح ويفعل callback في React."""
+    """يحل تحدي Turnstile عبر 2Captcha بالبروكسي المطابق للمتصفح ويفعل callback في Main World.
+    يرجع (ok: bool, callbacks_fired: int).
+    """
     if not TWOCAPTCHA_API_KEY:
         print("[TS] تنبيه: ظهر خطأ 600010 ومفتاح TWOCAPTCHA_API_KEY غير مضبوط في GitHub Secrets")
-        return False
+        return False, 0
 
     try:
         from twocaptcha import TwoCaptcha
     except ImportError:
         print("[TS] تنبيه: مكتبة 2captcha-python غير مثبتة في requirements.txt")
-        return False
+        return False, 0
 
     sitekey = None
     for _ in range(8):
@@ -449,7 +592,7 @@ def solve_with_2captcha(page, fallback_url, captured_sitekey=None):
 
     if not sitekey:
         print("[TS] تعذر استخراج sitekey لـ 2Captcha")
-        return False
+        return False, 0
 
     t0 = time.time()
     print(f"[TS] إرسال التحدي إلى 2Captcha (sitekey={sitekey[:12]}...)...")
@@ -462,11 +605,11 @@ def solve_with_2captcha(page, fallback_url, captured_sitekey=None):
         token = (res or {}).get("code")
     except Exception as e:
         print("[TS] فشل 2Captcha:", e)
-        return False
+        return False, 0
 
     if not token:
         print("[TS] 2Captcha لم يُرجع توكن")
-        return False
+        return False, 0
 
     total_cbs = 0
     for fr in page_frames(page):
@@ -478,7 +621,7 @@ def solve_with_2captcha(page, fallback_url, captured_sitekey=None):
             continue
     print(f"[TS] تم استلام توكن 2Captcha خلال {time.time() - t0:.1f} ثانية وحقنه (callbacks={total_cbs})...")
     page.wait_for_timeout(1500)
-    return True
+    return True, total_cbs
 
 
 # ───────────────────────── الخطوة 1: قراءة الإعدادات ─────────────────────────
@@ -1084,26 +1227,34 @@ class Watcher:
             if status == "600010":
                 self.last_600010 = True
                 if TWOCAPTCHA_API_KEY and captcha_attempts < 2:
-                    wait_gap = 1.5 if captcha_attempts == 0 else 8.0
+                    wait_gap = 1.5 if captcha_attempts == 0 else 10.0
                     if time.time() - last_action >= wait_gap:
                         if captcha_attempts > 0:
                             print("[TS] إعادة ضبط تحدي Turnstile لمحاولة 2Captcha ثانية...")
                             reset_turnstile_widgets(self.page)
                             self.page.wait_for_timeout(1000)
-                        solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey)
-                        captcha_attempts += 1
+                        ok, cbs = solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey)
+                        if ok and cbs == 0:
+                            print("[TS] تنبيه: تم حقن التوكن بدون العثور على callback — إيقاف تكرار 2Captcha لتوفير الرصيد")
+                            captcha_attempts = 2
+                        else:
+                            captcha_attempts += 1
                         last_action = time.time()
             elif status == "VISIBLE":
                 if TWOCAPTCHA_API_KEY and (FAST_2CAPTCHA or click_attempts >= 1):
                     if captcha_attempts < 2:
-                        wait_gap = 1.5 if captcha_attempts == 0 else 10.0
+                        wait_gap = 1.5 if captcha_attempts == 0 else 12.0
                         if time.time() - last_action >= wait_gap:
                             if captcha_attempts > 0:
                                 print("[TS] انتهت صلاحية التوكن السابق أو لم يكتمل — إعادة المحاولة عبر 2Captcha...")
                                 reset_turnstile_widgets(self.page)
                                 self.page.wait_for_timeout(1000)
-                            solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey)
-                            captcha_attempts += 1
+                            ok, cbs = solve_with_2captcha(self.page, self.s["url"], self.captured_sitekey)
+                            if ok and cbs == 0:
+                                print("[TS] تنبيه: تم حقن التوكن بدون العثور على callback — إيقاف تكرار 2Captcha لتوفير الرصيد")
+                                captcha_attempts = 2
+                            else:
+                                captcha_attempts += 1
                             last_action = time.time()
                 elif not TWOCAPTCHA_API_KEY or not FAST_2CAPTCHA:
                     max_clicks = 4 if not TWOCAPTCHA_API_KEY else 1
